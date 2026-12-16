@@ -203,45 +203,62 @@ class Surface(tk.Canvas):
             if c.winfo_exists() and isinstance(c, Surface): c._fit()
 
 
-class Link(tk.Label):
+def _bind_activate(widget):
+    """Ensure Enter activates ttk buttons/radios in addition to Space."""
+    widget.bind('<Return>', lambda e: (widget.invoke(), 'break')[1])
+    widget.bind('<KP_Enter>', lambda e: (widget.invoke(), 'break')[1])
+
+
+class Link(ttk.Button):
+    _styles = set()
+
     def __init__(self, master, text, command, color=PINK, bg=CARD, size=9, weight='bold'):
-        style = 'bold underline' if weight == 'bold' else 'underline'
-        super().__init__(master, text=text, fg=color, bg=bg, font=(FONT, size, style), cursor='hand2',
-                         padx=6, pady=4, takefocus=1, **focus_style(bg))
-        self.base, self._focused = color, False
-        self.bind('<Button-1>', lambda e: command())
-        self.bind('<Enter>', lambda e: self.configure(fg=PINK_HI))
-        self.bind('<Leave>', lambda e: self.configure(fg=PINK_HI if self._focused else self.base))
-        self.bind('<FocusIn>', self._on_focus_in)
-        self.bind('<FocusOut>', self._on_focus_out)
+        self._color, self._bg, self._size, self._weight = color, bg, size, weight
+        style = self._style_for(master, color, bg, size, weight)
+        super().__init__(master, text=text, command=command, style=style, cursor='hand2', takefocus=True)
+        _bind_activate(self)
 
-    def _on_focus_in(self, e=None):
-        self._focused = True
-        self.configure(fg=PINK_HI)
+    @classmethod
+    def _style_for(cls, master, color, bg, size, weight='bold'):
+        key = f'L_{color.lstrip("#")}_{bg.lstrip("#")}_{size}_{weight}.Link.TButton'
+        if key not in cls._styles:
+            st = ttk.Style(master)
+            font_style = 'bold underline' if weight == 'bold' else 'underline'
+            st.configure(key, foreground=color, background=bg, bordercolor=bg, lightcolor=bg, darkcolor=bg,
+                         font=(FONT, size, font_style), relief='flat', borderwidth=1, padding=(6, 4),
+                         focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+            st.map(key,
+                   foreground=[('active', PINK_HI), ('pressed', PINK_HI), ('focus', PINK_HI)],
+                   background=[('active', bg), ('pressed', bg), ('focus', bg)],
+                   bordercolor=[('focus', FOCUS_COLOR), ('!focus', bg)])
+            cls._styles.add(key)
+        return key
 
-    def _on_focus_out(self, e=None):
-        self._focused = False
-        self.configure(fg=self.base)
+    def configure(self, cnf=None, **kw):
+        fg = kw.pop('fg', kw.pop('foreground', None))
+        if isinstance(cnf, dict):
+            cnf = dict(cnf)
+            fg = cnf.pop('fg', cnf.pop('foreground', fg))
+        if fg is not None:
+            self._color = fg
+            kw['style'] = self._style_for(self, self._color, self._bg, self._size, self._weight)
+        return super().configure(cnf, **kw) if cnf is not None else super().configure(**kw)
+
+    config = configure
 
 
 class Ghost(ttk.Button):
     """A compact styled outline button backed by native ttk.Button"""
     def __init__(self, master, text, command, bg=CARD, height=32):
-        w = int(len(text) * 7.4) + 34
-        super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
-        self.text, self.command, self.hover, self.focused = text, command, False, False
-        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False)); self.bind('<ButtonRelease-1>', lambda e: self.command())
-        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
-        self._draw()
-    def _h(self, v): self.hover = v; self._draw()
-    def _f(self, v): self.focused = v; self._draw()
-    def _draw(self):
-        self.delete('all'); w, h = int(self['width']), int(self['height'])
-        ins = 2 if self.focused else 1
-        outline = FOCUS_COLOR if self.focused else (PINK if self.hover else BORDER)
-        width = FOCUS_THICKNESS if self.focused else 1
-        rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=outline, width=width)
-        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=(FONT, 9, 'bold'))
+        self.command = command
+        pad_y = max(3, (height - 20) // 2)
+        super().__init__(master, text=text, command=command, style='Ghost.TButton', cursor='hand2', takefocus=True)
+        if pad_y != 6:
+            st = ttk.Style(master)
+            key = f'Ghost{height}.Ghost.TButton'
+            st.configure(key, padding=(14, pad_y))
+            super().configure(style=key)
+        _bind_activate(self)
 
 
 class Badge(tk.Canvas):
@@ -251,50 +268,64 @@ class Badge(tk.Canvas):
         self.create_text(size // 2, size // 2, text=text, fill=fg, font=(FONT_D, 8 if len(text) > 2 else 10, 'bold'))
 
 
-class Choice(Surface):
-    """A selectable tile: a radio mark, a title and one line; the selected one has a pink outline"""
-    def __init__(self, master, title, sub, command):
-        super().__init__(master, pad=14, radius=12, fill=FIELD, outline=BORDER, bg=CARD)
-        self.configure(takefocus=1)
-        self.command, self.selected, self.focused = command, False, False
-        b = self.body
-        self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
-        t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
-        t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w'); t1.pack(fill='x')
-        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=290); t2.pack(fill='x')
-        for w in (self, b, self.mark, t, t1, t2):
-            w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
-        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
+class Choice(ttk.Radiobutton):
+    """A selectable radio tile backed by native ttk.Radiobutton"""
+    def __init__(self, master, title, sub, command, variable=None, value=None):
+        self._var = variable
+        self._val = value
+        self._selected = False
+        kw = dict(text=f'{title}\n{sub}', command=command, style='Choice.TRadiobutton', cursor='hand2', takefocus=True)
+        if variable is not None:
+            kw['variable'] = variable
+            kw['value'] = value
+        super().__init__(master, **kw)
+        _bind_activate(self)
+        self.bind('<Left>', lambda e: self._step(-1))
+        self.bind('<Up>', lambda e: self._step(-1))
+        self.bind('<Right>', lambda e: self._step(1))
+        self.bind('<Down>', lambda e: self._step(1))
         self.select(False)
 
-    def _f(self, v):
-        self.focused = v
-        self.outline = FOCUS_COLOR if v else (PINK if self.selected else BORDER)
-        self.outline_width = FOCUS_THICKNESS if v else 1
-        self._layout()
+    def _step(self, delta):
+        siblings = [w for w in self.master.winfo_children() if isinstance(w, Choice) and w._var is self._var]
+        if len(siblings) < 2:
+            return None
+        target = siblings[(siblings.index(self) + delta) % len(siblings)]
+        target.focus_set()
+        target.invoke()
+        return 'break'
 
     def select(self, on):
-        self.selected = on
-        self.outline = FOCUS_COLOR if self.focused else (PINK if on else BORDER)
-        self.outline_width = FOCUS_THICKNESS if self.focused else 1
-        self._layout()
-        m = self.mark; m.delete('all')
-        m.create_oval(2, 2, 16, 16, outline=PINK if on else FAINT, width=1.5)
-        if on: m.create_oval(6, 6, 12, 12, fill=PINK, outline='')
+        self._selected = bool(on)
+        if self._var is not None and on:
+            self._var.set(self._val)
+        self.configure(style='Selected.Choice.TRadiobutton' if on else 'Choice.TRadiobutton')
 
 
 class BuildButton(ttk.Frame):
     """The main action: a native ttk.Button for ready/done/disabled and a ttk.Progressbar + label while running"""
     H = 58
     def __init__(self, master, command):
-        super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
-        self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
-        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
-        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
-        self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done') and self.command()); self.bind('<Configure>', lambda e: self.draw())
+        super().__init__(master, style='Bg.TFrame')
+        self.command, self._mode, self.frac, self.label, self.sub = command, 'ready', 0.0, 'Build IPA', ''
+        self.button = ttk.Button(self, text=self.label, command=self._invoke, style='Primary.TButton', cursor='hand2', takefocus=True)
+        _bind_activate(self.button)
 
-    def _h(self, v): self.hover = v; self.draw()
-    def _f(self, v): self.focused = v; self.draw()
+        self.progress_frame = ttk.Frame(self, style='Field.TFrame', padding=(16, 10))
+        hdr = ttk.Frame(self.progress_frame, style='Field.TFrame')
+        hdr.pack(fill='x', pady=(0, 6))
+        self.progress_lbl = ttk.Label(hdr, text='', style='Progress.TLabel', anchor='w')
+        self.progress_lbl.pack(side='left', fill='x', expand=True)
+        self.pct_lbl = ttk.Label(hdr, text='0%', style='ProgressPct.TLabel', anchor='e')
+        self.pct_lbl.pack(side='right')
+        self.progress = ttk.Progressbar(self.progress_frame, orient='horizontal', mode='determinate',
+                                        maximum=100.0, value=0.0, style='Pink.Horizontal.TProgressbar')
+        self.progress.pack(fill='x')
+        self.set('ready', 'Build IPA')
+
+    def _invoke(self):
+        if self._mode in ('ready', 'done'):
+            self.command()
 
     def set(self, state, label=None, frac=None, sub=None):
         self._mode = state
@@ -309,35 +340,14 @@ class BuildButton(ttk.Frame):
             if not self.progress_frame.winfo_ismapped():
                 self.progress_frame.pack(fill='x')
             return
-        self.create_oval(0, y0, h, y1, fill=left_col, outline='')
-        self.create_oval(upto - h, y0, upto, y1, fill=right_col, outline='')
-        x_start, x_end = r, upto - r
-        if x_end > x_start:
-            bands = min(24, max(1, int((x_end - x_start) // 16)))
-            step = (x_end - x_start) / bands
-            for i in range(bands):
-                bx1 = x_start + i * step
-                bx2 = x_start + (i + 1) * step + 1
-                col = mix(grad[0], grad[1], (bx1 + bx2) / (2.0 * max(1.0, w)))
-                self.create_rectangle(bx1, y0, min(bx2, x_end + 1), y1, fill=col, outline='')
-
-    def draw(self):
-        self.delete('all'); w = self.winfo_width()
-        if w < 10: return
-        h = self.H - 6
-        if self.state == 'disabled':
-            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
-        elif self.state == 'running':
-            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
-            if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
-            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
-            self.create_text(w - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
+        self.progress_frame.pack_forget()
+        self.button.configure(text=self.label, cursor='hand2' if state in ('ready', 'done') else 'arrow')
+        if state == 'disabled':
+            self.button.state(['disabled'])
         else:
-            self._pill(w, w, GRAD_HI if self.hover else GRAD)
-            self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
-        if self.focused:
-            rounded(self, 2, 2, w - 2, self.H - 2, (self.H - 4) // 2, fill='', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+            self.button.state(['!disabled'])
+        if not self.button.winfo_ismapped():
+            self.button.pack(fill='x')
 
 
 class App(tk.Tk):
@@ -387,8 +397,84 @@ class App(tk.Tk):
         st.configure('ProgressPct.TLabel', background=FIELD, foreground='#ffffff', font=(FONT_D, 11, 'bold'))
         st.configure('Dark.Vertical.TScrollbar', background=FIELD_HI, troughcolor=BG, bordercolor=BG, arrowcolor=FAINT, lightcolor=FIELD_HI, darkcolor=FIELD_HI, gripcount=0)
         st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=FOCUS_COLOR)
-        st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
-               bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
+        st.map('Dark.TCombobox',
+               fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)],
+               selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
+               bordercolor=[('focus', FOCUS_COLOR), ('!focus', BORDER)],
+               lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
+
+        st.configure('Link.TButton', foreground=PINK, background=CARD, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
+                     font=(FONT, 9, 'bold underline'), relief='flat', borderwidth=1, padding=(6, 4), focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Link.TButton',
+               foreground=[('active', PINK_HI), ('pressed', PINK_HI), ('focus', PINK_HI)],
+               bordercolor=[('focus', FOCUS_COLOR)])
+
+        st.configure('Ghost.TButton', background=FIELD, foreground=TEXT, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(14, 6), focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Ghost.TButton',
+               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
+               foreground=[('active', TEXT), ('disabled', FAINT)],
+               bordercolor=[('focus', FOCUS_COLOR), ('active', PINK), ('!focus', BORDER)])
+
+        st.configure('Primary.TButton', background=PINK, foreground='#ffffff', bordercolor=PINK, lightcolor=PINK, darkcolor=PINK_LO,
+                     font=(FONT_D, 13, 'bold'), relief='solid', borderwidth=2, padding=(16, 13), focuscolor='#ffffff', focusthickness=FOCUS_THICKNESS)
+        st.map('Primary.TButton',
+               background=[('disabled', FIELD), ('pressed', PINK_LO), ('active', PINK_HI)],
+               foreground=[('disabled', FAINT), ('!disabled', '#ffffff')],
+               bordercolor=[('focus', '#ffffff'), ('disabled', BORDER), ('active', PINK_HI), ('!focus', PINK)])
+
+        st.configure('DialogPrimary.TButton', background=PINK_LO, foreground=TEXT, bordercolor=PINK_LO, lightcolor=PINK_LO, darkcolor=PINK_LO,
+                     font=(FONT, 10, 'bold'), relief='solid', borderwidth=1, padding=(14, 6), focuscolor='#ffffff', focusthickness=FOCUS_THICKNESS)
+        st.map('DialogPrimary.TButton',
+               background=[('active', PINK), ('pressed', PINK)],
+               bordercolor=[('focus', '#ffffff'), ('active', PINK), ('!focus', PINK_LO)])
+
+        st.configure('Pill.TButton', background=CARD, foreground=MUTED, bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD,
+                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(12, 5), focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Pill.TButton',
+               background=[('active', FIELD), ('pressed', FIELD)],
+               bordercolor=[('focus', FOCUS_COLOR), ('active', PINK), ('!focus', BORDER)])
+        st.configure('Ok.Pill.TButton', foreground=OK)
+        st.configure('Bad.Pill.TButton', foreground=BAD)
+
+        st.configure('Drop.TButton', background='#16161c', foreground=TEXT, bordercolor='#3a3a48', lightcolor='#16161c', darkcolor='#16161c',
+                     font=(FONT, 10, 'bold'), relief='solid', borderwidth=2, padding=(18, 22), anchor='center', justify='center',
+                     focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Drop.TButton',
+               background=[('active', FIELD), ('pressed', FIELD_HI)],
+               bordercolor=[('focus', FOCUS_COLOR), ('active', PINK), ('!focus', '#3a3a48')])
+
+        st.configure('Remove.TButton', background=FIELD, foreground=MUTED, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(8, 4), focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Remove.TButton',
+               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
+               foreground=[('active', BAD), ('focus', BAD), ('!focus', MUTED)],
+               bordercolor=[('focus', FOCUS_COLOR), ('active', BAD), ('!focus', BORDER)])
+
+        choice_layout = [('Radiobutton.border', {'sticky': 'nswe', 'border': '1', 'children': [
+            ('Radiobutton.padding', {'sticky': 'nswe', 'children': [
+                ('Radiobutton.indicator', {'side': 'left', 'sticky': 'n'}),
+                ('Radiobutton.focus', {'side': 'left', 'sticky': 'nswe', 'children': [
+                    ('Radiobutton.label', {'sticky': 'nswe'})]})]})]})]
+        st.layout('Choice.TRadiobutton', choice_layout)
+        st.configure('Choice.TRadiobutton', background=FIELD, foreground=TEXT, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+                     indicatorcolor=FIELD_HI, font=(FONT, 9), relief='solid', borderwidth=2, padding=(12, 10),
+                     wraplength=290, justify='left', anchor='nw', focuscolor=FOCUS_COLOR, focusthickness=FOCUS_THICKNESS)
+        st.map('Choice.TRadiobutton',
+               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
+               indicatorcolor=[('selected', PINK), ('active', PINK_HI)],
+               bordercolor=[('focus', FOCUS_COLOR), ('selected', PINK), ('active', PINK_HI), ('!focus', BORDER)])
+        st.layout('Selected.Choice.TRadiobutton', choice_layout)
+        st.configure('Selected.Choice.TRadiobutton', background=FIELD, foreground=TEXT, bordercolor=PINK, lightcolor=FIELD, darkcolor=FIELD,
+                     indicatorcolor=PINK, font=(FONT, 9), relief='solid', borderwidth=2, padding=(12, 10),
+                     wraplength=290, justify='left', anchor='nw', focuscolor='#ffffff', focusthickness=FOCUS_THICKNESS)
+        st.map('Selected.Choice.TRadiobutton',
+               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
+               indicatorcolor=[('selected', PINK), ('active', PINK_HI)],
+               bordercolor=[('focus', '#ffffff'), ('!focus', PINK)])
+
+        st.configure('Pink.Horizontal.TProgressbar', troughcolor=CARD, background=PINK, bordercolor=BORDER,
+                     lightcolor=PINK_HI, darkcolor=PINK_LO, thickness=14)
         self.option_add('*TCombobox*Listbox.background', FIELD)
         self.option_add('*TCombobox*Listbox.foreground', TEXT)
         self.option_add('*TCombobox*Listbox.selectBackground', PINK_LO)
@@ -445,11 +531,9 @@ class App(tk.Tk):
         tt = tk.Frame(hdr, bg=BG); tt.pack(side='left', padx=14)
         tk.Label(tt, text='NXNative', bg=BG, fg=TEXT, font=(FONT_D, 20, 'bold')).pack(anchor='w')
         tk.Label(tt, text='Native iPhone & iPad builds, made on Windows', bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w')
-        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right')
-        self._pill_focused, self._pill_state = False, ('Checking tools…', FAINT)
-        self.pill.bind('<Button-1>', lambda e: self._open_doctor())
-        self.pill.bind('<FocusIn>', lambda e: self._set_pill_focus(True))
-        self.pill.bind('<FocusOut>', lambda e: self._set_pill_focus(False))
+        self.pill = ttk.Button(hdr, text='● Checking tools…', command=self._open_doctor, style='Pill.TButton', cursor='hand2', takefocus=True)
+        _bind_activate(self.pill)
+        self.pill.pack(side='right')
         self._pill('Checking tools…', FAINT)
         nav = tk.Frame(wrap, bg=BG)
         nav.pack(fill='x', pady=(0, 10))
@@ -473,11 +557,12 @@ class App(tk.Tk):
         Link(self.more, 'Choose folder', self._add_folder).pack(side='left')
         self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
         self.files_box = tk.Frame(b, bg=CARD); self.files_box.pack(fill='x', pady=(14, 0))
-        self.drop = tk.Canvas(self.files_box, height=118, bg=CARD, highlightthickness=0, cursor='hand2', takefocus=1)
-        self._drop_hover = self._drop_focused = False
-        self.drop.bind('<Configure>', lambda e: self._draw_drop()); self.drop.bind('<Button-1>', lambda e: self._add_files())
-        self.drop.bind('<Enter>', lambda e: self._draw_drop(True)); self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
-        self.drop.bind('<FocusIn>', lambda e: self._set_drop_focus(True)); self.drop.bind('<FocusOut>', lambda e: self._set_drop_focus(False))
+        self.drop = ttk.Button(
+            self.files_box,
+            text='+\nDrop or click to choose your NSP / XCI / NUP files\nNSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too',
+            command=self._add_files, style='Drop.TButton', cursor='hand2', takefocus=True,
+        )
+        _bind_activate(self.drop)
         self.rows = tk.Frame(self.files_box, bg=CARD)
         actions = tk.Frame(b, bg=CARD)
         actions.pack(fill='x', pady=(10, 0))
@@ -571,37 +656,9 @@ class App(tk.Tk):
         sub_lbl = tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); sub_lbl.pack(fill='x')
         t.bind('<Configure>', lambda e, s=sub_lbl: s.configure(wraplength=max(160, e.width)))
 
-    def _set_pill_focus(self, focused):
-        self._pill_focused = focused
-        self._pill(*self._pill_state)
-
     def _pill(self, text, color):
-        self._pill_state = (text, color)
-        c = self.pill; c.delete('all'); w = int(c['width'])
-        if self._pill_focused:
-            rounded(c, 2, 2, w - 2, 28, 13, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
-        else:
-            rounded(c, 1, 1, w - 1, 29, 14, fill=CARD, outline=BORDER)
-        c.create_oval(14, 11, 22, 19, fill=color, outline='')
-        c.create_text(30, 15, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=(FONT, 9))
-
-    def _set_drop_focus(self, focused):
-        self._drop_focused = focused
-        self._draw_drop()
-
-    def _draw_drop(self, hover=None):
-        if hover is not None: self._drop_hover = hover
-        hover = self._drop_hover
-        c = self.drop; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
-        if w < 10 or h < 10: return
-        if self._drop_focused:
-            rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else '#16161c', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
-        else:
-            rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else '#16161c', outline=PINK if hover else '#3a3a48', dash=(6, 4), width=1)
-        c.create_oval(w // 2 - 17, 22, w // 2 + 17, 56, fill=PINK_DEEP, outline='')
-        c.create_text(w // 2, 38, text='+', fill=PINK, font=(FONT_D, 18, 'bold'))
-        c.create_text(w // 2, 76, text='Drop or click to choose your NSP / XCI / NUP files', fill=TEXT, font=(FONT, 10, 'bold'))
-        c.create_text(w // 2, 96, text='NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too', fill=FAINT, font=(FONT, 9))
+        style = 'Ok.Pill.TButton' if color == OK else 'Bad.Pill.TButton' if color == BAD else 'Pill.TButton'
+        self.pill.configure(text=f'● {text}', style=style)
 
     def _entry(self, parent, var, placeholder=''):
         e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
@@ -657,13 +714,11 @@ class App(tk.Tk):
         self.adv_open = not self.adv_open
         if self.adv_open:
             self.adv.pack(fill='x')
-            self.adv_link.base = PINK
-            self.adv_link.configure(text='Advanced options ▾', fg=PINK_HI if self.adv_link._focused else PINK)
+            self.adv_link.configure(text='Advanced options ▾', fg=PINK)
             self._update_mods_summary()
         else:
             self.adv.pack_forget()
-            self.adv_link.base = MUTED
-            self.adv_link.configure(text='Advanced options ▸', fg=PINK_HI if self.adv_link._focused else MUTED)
+            self.adv_link.configure(text='Advanced options ▸', fg=MUTED)
         self.after_idle(self._fit_all)
 
     def _active_mods_dir(self):
@@ -745,11 +800,9 @@ class App(tk.Tk):
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
                 name = p.name if len(p.name) < 62 else p.name[:58] + '…'
                 tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
-                x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2',
-                             padx=8, pady=4, takefocus=1, **focus_style(FIELD)); x.pack(side='right', padx=(10, 4))
-                x.bind('<Button-1>', lambda e, i=i: self._remove(i))
-                x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
-                x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
+                x = ttk.Button(rb, text='Remove', command=lambda i=i: self._remove(i), style='Remove.TButton', cursor='hand2', takefocus=True)
+                _bind_activate(x)
+                x.pack(side='right', padx=(10, 4))
                 tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
@@ -1092,10 +1145,10 @@ class App(tk.Tk):
             else: messagebox.showinfo('Logs', 'No stage logs are available for this build.', parent=win)
 
         def action(label, command, primary=False):
-            tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
-                      activebackground=PINK if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
-                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
-                      **focus_style(BG)).pack(side='left', padx=(0, 10))
+            btn = ttk.Button(footer, text=label, command=command,
+                             style='DialogPrimary.TButton' if primary else 'Ghost.TButton', cursor='hand2', takefocus=True)
+            _bind_activate(btn)
+            btn.pack(side='left', padx=(0, 10))
         if tab == 'Queue':
             action('Pause after current' if self.running_queue else 'Run queue', run, True)
             action('Remove from queue', remove)
@@ -1196,6 +1249,7 @@ class App(tk.Tk):
         Ghost(win, 'Clear selected', clear, bg=BG).pack(anchor='e', padx=18, pady=12)
         self._bind_dialog_close(win, trigger)
         populate()
+        choices.focus_set()
         return win
 
     def _catalog(self):
@@ -1209,7 +1263,7 @@ class App(tk.Tk):
             messagebox.showinfo('Achievements', 'No bundled catalog for this selection. Automatic achievement hooks can still run.'); return
         win = tk.Toplevel(self); win.title(game['name'] + ' · Achievements'); dark_title_bar(win)
         box = tk.Text(win, bg=CARD, fg=TEXT, font=(FONT, 11), wrap='word', padx=18, pady=16,
-                      highlightthickness=2, highlightbackground=BORDER, highlightcolor=PINK)
+                      **focus_style(BORDER))
         box.pack(fill='both', expand=True)
         box.tag_configure('title', foreground=PINK_HI, font=(FONT, 12, 'bold'))
         for row in path.read_text(encoding='utf-8').splitlines():
