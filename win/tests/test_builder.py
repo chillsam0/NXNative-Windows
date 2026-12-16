@@ -228,3 +228,137 @@ class Builder(unittest.TestCase):
             self.assertFalse(app.running_queue)
             self.assertEqual(app.library.history[0]['status'], 'Cancelled')
             self.assertEqual(app.library.queue, jobs[3:])
+
+    def test_gui_no_mouse_only_controls_or_hidden_focus_rings(self):
+        src = (WIN / 'gui.pyw').read_text(encoding='utf-8')
+        self.assertNotIn('<Button-1>', src)
+        self.assertNotIn('<ButtonRelease-1>', src)
+        for line in src.splitlines():
+            if 'tk.Checkbutton(' in line or 'tk.Listbox(' in line:
+                self.assertNotIn('highlightthickness=0', line)
+
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_ttk_widgets_keyboard_navigation_and_dialogs(self):
+        import tkinter as tk
+        from tkinter import ttk
+        spec = importlib.util.spec_from_loader('gui_a11y_test', SourceFileLoader('gui_a11y_test', str(WIN / 'gui.pyw')))
+        gui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gui)
+        gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
+        library.save(gui.SETTINGS, {'check_updates': False})
+        gui.App._doctor = lambda app: None
+        gui.enable_file_drop = lambda *a: None
+        app = gui.App()
+        self.addCleanup(app.destroy)
+        app.geometry('860x520+0+0')
+        app.update()
+
+        # Native ttk inheritance for shared and inline controls
+        self.assertIsInstance(app.pill, ttk.Button)
+        self.assertIsInstance(app.drop, ttk.Button)
+        self.assertIsInstance(app.queue_link, ttk.Button)
+        self.assertIsInstance(app.btn, ttk.Frame)
+        self.assertIsInstance(app.btn.button, ttk.Button)
+        self.assertIsInstance(app.btn.progress, ttk.Progressbar)
+        for tl in (*app.tiles, *app.iml_tiles):
+            self.assertIsInstance(tl, ttk.Radiobutton)
+
+        # Disabled -> ready -> running -> done BuildButton states
+        self.assertIn('disabled', app.btn.button.state())
+        nsp = self.root / 'Sample [010015100B514000][v0].nsp'
+        nsp.write_bytes(b'0' * 1024)
+        keys = self.root / 'prod.keys'
+        keys.write_text('k=0\n', encoding='utf-8')
+        app.files = [str(nsp)]
+        app.keys = str(keys)
+        app._refresh()
+        app.update()
+        self.assertNotIn('disabled', app.btn.button.state())
+
+        # Per-file remove control is a ttk.Button labeled "Remove"
+        remove_btns = []
+        def _walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, ttk.Button) and c.cget('text') == 'Remove':
+                    remove_btns.append(c)
+                _walk(c)
+        _walk(app.rows)
+        self.assertEqual(len(remove_btns), 1)
+
+        # Arrow keys switch Choice radio tiles and keep shared BooleanVar synced
+        self.assertFalse(app.split)
+        app.tiles[0]._step(1)
+        self.assertTrue(app.split)
+        self.assertTrue(app.split_var.get())
+        app.tiles[1]._step(-1)
+        self.assertFalse(app.split)
+        self.assertFalse(app.split_var.get())
+
+        self.assertTrue(app.iml)
+        app.iml_tiles[0]._step(1)
+        self.assertFalse(app.iml)
+        self.assertFalse(app.iml_var.get())
+
+        # Running state shows native ttk.Progressbar and readable status text
+        app.btn.set('running', 'Building the app', 0.5)
+        app.update()
+        self.assertEqual(app.btn.progress_lbl.cget('text'), 'Building the app')
+        self.assertEqual(app.btn.pct_lbl.cget('text'), '50%')
+        self.assertAlmostEqual(float(app.btn.progress.cget('value')), 50.0)
+
+        # Advanced checkbuttons have visible focus rings (highlightthickness=2, highlightcolor=PINK)
+        app._toggle_adv()
+        app.update()
+        cbs = []
+        def _find_cbs(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Checkbutton):
+                    cbs.append(c)
+                _find_cbs(c)
+        _find_cbs(app.adv)
+        self.assertEqual(len(cbs), 4)
+        for cb in cbs:
+            self.assertEqual(int(cb.cget('highlightthickness')), 2)
+            self.assertEqual(cb.cget('highlightcolor'), gui.PINK)
+
+        # Focus-into-view scrolls canvas when focusing a lower widget
+        app._canvas.yview_moveto(0.0)
+        app.update()
+        app._scroll_into_view(cbs[-1])
+        self.assertGreater(app._canvas.yview()[0], 0.0)
+
+        # Dialogs bind Escape and _cache Listbox has visible focus indicator
+        app.pill.focus_set()
+        app._open_doctor()
+        app.update()
+        self.assertTrue(app._doctor_win.winfo_exists())
+        app._doctor_win.event_generate('<Escape>')
+        app.update()
+        self.assertFalse(app._doctor_win.winfo_exists())
+
+        app._cache()
+        app.update()
+        cache_wins = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == 'Build cache']
+        self.assertEqual(len(cache_wins), 1)
+        listboxes = [c for c in cache_wins[0].winfo_children() if isinstance(c, tk.Listbox)]
+        self.assertEqual(len(listboxes), 1)
+        self.assertEqual(int(listboxes[0].cget('highlightthickness')), 2)
+        self.assertEqual(listboxes[0].cget('highlightcolor'), gui.PINK)
+        cache_wins[0].event_generate('<Escape>')
+        app.update()
+        self.assertFalse(cache_wins[0].winfo_exists())
+
+        app._browse('Library')
+        app.update()
+        self.assertTrue(app.browser.winfo_exists())
+        app.browser.event_generate('<Escape>')
+        app.update()
+        self.assertFalse(app.browser.winfo_exists())
+
+        # Remove button removes the file when invoked
+        remove_btns.clear()
+        _walk(app.rows)
+        self.assertEqual(len(remove_btns), 1)
+        remove_btns[0].invoke()
+        self.assertEqual(app.files, [])
+
