@@ -9,12 +9,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
+REAL_RUN_PARALLEL = nsp.proc_group.run_parallel
 
 APP = 0x010020D01AD24000
 
@@ -40,12 +42,22 @@ class Nsz(unittest.TestCase):
         self.base = self.tmp / 'Game [v0].nsz'; pfs0(self.base, [meta(APP), 'a.ncz'])
         self.upd = self.tmp / 'Game [v65536].nsz'; pfs0(self.upd, [meta(APP | 0x800, 65536), 'b.ncz'])
         self.keys = self.tmp / 'custom keys' / 'console.keys'; self.keys.parent.mkdir(); self.keys.write_text('test keys\n')
-        self.runs, self.fail_conversion, self.expect_key_symlink = [], False, True
-        for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_nsz),
+        self.runs, self.cmds, self.fail_conversion, self.expect_key_symlink = [], [], False, True
+        for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp.proc_group, 'run_parallel', self.fake_run_parallel),
                    mock.patch.object(importlib.util, 'find_spec', lambda m, *a: object() if m == 'nsz' else None)):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def fake_nsz(self, cmd, log, env=None, cwd=None, on_line=None):   # nsz -D -o OUT SRC, with keys.txt available before import; or a partial output and a non-zero exit
+    def fake_run_parallel(self, items, jobs, make_cmd, log_path, *, env=None, make_cwd=None, tool='subprocess', on_done=None, poll=0.2):
+        for done, item in enumerate(items, 1):
+            cmd = make_cmd(item)
+            log = log_path(item)
+            cwd = make_cwd(item) if make_cwd is not None else None
+            self.cmds.append(cmd)
+            self.fake_nsz(cmd, log, env=env, cwd=cwd, item=item)
+            if on_done is not None:
+                on_done(done)
+
+    def fake_nsz(self, cmd, log, env=None, cwd=None, on_line=None, item=None):   # nsz -D -o OUT SRC, with keys.txt available before import; or a partial output and a non-zero exit
         src, out = Path(cmd[-1]), Path(cmd[cmd.index('-o') + 1])
         self.assertTrue(src.is_absolute())
         self.assertTrue(out.is_absolute())
@@ -66,7 +78,9 @@ class Nsz(unittest.TestCase):
         if src.suffix not in nsp.COMPRESSED: return   # the real nsz: PathTools.isCompressedGame takes a lowercase extension only, skips anything else and exits 0 with no output
         self.assertEqual(src, src.resolve())   # and it resolves a symlink before it looks at the extension
         (out / (src.stem + nsp.COMPRESSED[src.suffix])).write_bytes(b'partial' if self.fail_conversion else b'nsp of ' + src.name.encode())
-        if self.fail_conversion: raise nsp.BuildError('nsz exit code 1')
+        if self.fail_conversion:
+            Path(log).write_text('nsz exit code 1\n')
+            raise nsp.proc_group.ParallelError(item, 1, (), 5.0, log)
 
     def test_scan_and_convert(self):
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
@@ -168,12 +182,11 @@ class Nsz(unittest.TestCase):
                 mock.patch.object(subprocess, 'run', lambda *a, **k: done))
 
     def test_nsz_executable_on_path(self):   # no nsz module: a standalone nsz 5 executable on PATH converts instead, its keys given by --keys
-        app, fam = nsp.scan_nsps(self.tmp, fake_contents); cmds = []
-        fake = lambda cmd, log, env=None, cwd=None, on_line=None: (cmds.append(cmd), self.fake_nsz(cmd, log, env, cwd))
+        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
         a, b, c = self.standalone('usage: nsz [-D] ... --keys KEYS')
-        with a, b, c, mock.patch.object(nsp, 'run', fake):
+        with a, b, c:
             fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': '/tools'})
-        self.assertEqual({str(c[0]) for c in cmds}, {'/tools/nsz'})
+        self.assertEqual({str(c[0]) for c in self.cmds}, {'/tools/nsz'})
         self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
 
     def test_nsz_executable_without_keys_option(self):   # an nsz before 5.0 on PATH: it would find no keys, so the build stops and says why
@@ -208,10 +221,161 @@ class Nsz(unittest.TestCase):
                        'out=$3; src=$4; name=${src##*/}; name=${name%.nsz}.nsp\nprintf "converted" > "$out/$name"\n')
         exe.chmod(0o755)
         app, fam = nsp.scan_nsps(self.tmp, fake_contents)
-        with mock.patch.object(importlib.util, 'find_spec', return_value=None), mock.patch.object(nsp, 'run', side_effect=lambda cmd, log, **kw: subprocess.run(cmd, check=True, env=kw['env'], cwd=kw['cwd'])):
+        with mock.patch.object(importlib.util, 'find_spec', return_value=None), mock.patch.object(nsp.proc_group, 'run_parallel', REAL_RUN_PARALLEL):
             fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': 'tools'})
         self.assertEqual(fam['base'].read_bytes(), b'converted')
         self.assertEqual(fam['updates'][0][1].read_bytes(), b'converted')
+
+
+class ParallelNszAndAoc(unittest.TestCase):
+    """Real proc_group.run_parallel execution for decompress_nsz and extract_aoc: concurrency, isolated cwd, deterministic output, and cleanup on failure."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.keys = self.tmp / 'prod.keys'; self.keys.write_text('test keys\n')
+
+    def _write_stub(self, name, body):
+        script = self.tmp / name
+        script.write_text(f'#!{sys.executable}\n{body}')
+        script.chmod(0o755)
+        return script
+
+    def test_decompress_nsz_parallel_speedup_and_isolation(self):
+        tools = self.tmp / 'tools'; tools.mkdir()
+        exe = tools / 'nsz'
+        exe.write_text(
+            f'#!{sys.executable}\n'
+            'import os, pathlib, sys, time\n'
+            'if "--help" in sys.argv:\n'
+            '    print("usage: nsz --keys KEYS"); sys.exit(0)\n'
+            'out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])\n'
+            'src = pathlib.Path(sys.argv[-1])\n'
+            'assert pathlib.Path.cwd().resolve() == out.resolve(), (pathlib.Path.cwd(), out)\n'
+            'assert (out / "keys.txt").read_text() == "test keys\\n"\n'
+            'scratch = out / "scratch.tmp"\n'
+            'assert not scratch.exists(), "shared scratch dir"\n'
+            'scratch.write_text(src.name)\n'
+            'time.sleep(0.2)\n'
+            'assert scratch.read_text() == src.name\n'
+            'dst = out / (src.stem + ".nsp")\n'
+            'dst.write_bytes(b"out:" + src.name.encode())\n'
+        )
+        exe.chmod(0o755)
+        base = self.tmp / 'Base.nsz'; pfs0(base, [meta(APP), 'a.ncz'])
+        u1 = self.tmp / 'Upd1.NSZ'; pfs0(u1, [meta(APP | 0x800, 65536), 'b.ncz'])
+        d1 = self.tmp / 'Dlc1.nsz'; pfs0(d1, [meta(APP + 0x1001, 0), 'c.ncz'])
+        d2 = self.tmp / 'Dlc2.NSZ'; pfs0(d2, [meta(APP + 0x1002, 0), 'd.ncz'])
+        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        prog = mock.Mock()
+        t0 = time.monotonic()
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'say', lambda m: None), \
+             mock.patch.object(importlib.util, 'find_spec', return_value=None), \
+             mock.patch.object(os, 'cpu_count', return_value=4):
+            fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': str(tools)})
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.7, f'expected parallel speedup over ~0.8s serial, took {dt:.3f}s')
+        out = self.tmp / f'{APP:016X}_build' / 'nsp'
+        self.assertFalse((out / 'partial').exists())
+        self.assertEqual(fam['base'].read_bytes(), b'out:Base.nsz')
+        self.assertEqual(fam['updates'][0][1].read_bytes(), b'out:Upd1.nsz')
+        self.assertEqual({p.read_bytes() for _, _, p in fam['dlc']}, {b'out:Dlc1.nsz', b'out:Dlc2.nsz'})
+        done_vals = [c.kwargs['done'] for c in prog.set.call_args_list if 'done' in c.kwargs]
+        self.assertEqual(done_vals[-1], 4)
+
+    def test_decompress_nsz_failure_reaps_siblings_and_cleans_partial(self):
+        tools = self.tmp / 'tools'; tools.mkdir()
+        pids_file = self.tmp / 'pids.txt'
+        exe = tools / 'nsz'
+        exe.write_text(
+            f'#!{sys.executable}\n'
+            'import os, pathlib, sys, time\n'
+            'if "--help" in sys.argv:\n'
+            '    print("usage: nsz --keys KEYS"); sys.exit(0)\n'
+            'src = pathlib.Path(sys.argv[-1])\n'
+            f'with open({str(pids_file)!r}, "a") as f: f.write(f"{{os.getpid()}}\\n")\n'
+            'if "Fail" in src.name:\n'
+            '    time.sleep(0.1)\n'
+            '    print("boom on", src.name)\n'
+            '    sys.exit(2)\n'
+            'time.sleep(30)\n'
+        )
+        exe.chmod(0o755)
+        base = self.tmp / 'Slow1.nsz'; pfs0(base, [meta(APP), 'a.ncz'])
+        u1 = self.tmp / 'Fail.nsz'; pfs0(u1, [meta(APP | 0x800, 65536), 'b.ncz'])
+        d1 = self.tmp / 'Slow2.nsz'; pfs0(d1, [meta(APP + 0x1001, 0), 'c.ncz'])
+        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        prog = mock.Mock()
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'say', lambda m: None), \
+             mock.patch.object(importlib.util, 'find_spec', return_value=None), \
+             mock.patch.object(os, 'cpu_count', return_value=4):
+            with self.assertRaisesRegex(nsp.BuildError, r'nsz exit code 2 on Fail\.nsz'):
+                nsp.decompress_nsz(self.tmp, app, fam, self.keys, {'PATH': str(tools)})
+        prog.end.assert_called_with(ok=False)
+        out = self.tmp / f'{APP:016X}_build' / 'nsp'
+        self.assertFalse((out / 'partial').exists())
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [])
+        for line in pids_file.read_text().splitlines():
+            pid = int(line)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_extract_aoc_parallel_speedup_and_deterministic_say(self):
+        nx = self._write_stub(
+            'fake_nx.py',
+            'import pathlib, sys, time\n'
+            'out = pathlib.Path(sys.argv[4])\n'
+            'tid = sys.argv[6]\n'
+            'time.sleep(0.2)\n'
+            'out.write_bytes(b"img:" + tid.encode())\n',
+        )
+        work, logs = self.tmp / 'work', self.tmp / 'logs'
+        work.mkdir()
+        dlcs = []
+        for idx in (4, 1, 3, 2):
+            p = self.tmp / f'dlc_{idx}.nsp'; p.write_bytes(f'dlc{idx}'.encode())
+            dlcs.append((APP + 0x1000 + idx, 0, p))
+        said, prog = [], mock.Mock()
+        t0 = time.monotonic()
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'say', said.append), \
+             mock.patch.object(os, 'cpu_count', return_value=4):
+            out = nsp.extract_aoc(nx, self.keys, REPO, work, APP, {'dlc': dlcs}, logs)
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.7, f'expected parallel speedup over ~0.8s serial, took {dt:.3f}s')
+        self.assertEqual(out, work / 'aoc')
+        self.assertEqual(said, [f'DLC index {i}: dlc_{i}.nsp' for i in (1, 2, 3, 4)])
+        for i in (1, 2, 3, 4):
+            self.assertEqual((out / f'{i}.img').read_bytes(), f'img:{APP + 0x1000 + i:016x}'.encode())
+        self.assertTrue((work / 'aoc.key').is_file())
+        done_vals = [c.kwargs['done'] for c in prog.set.call_args_list if 'done' in c.kwargs]
+        self.assertEqual(done_vals[-1], 4)
+
+    def test_extract_aoc_failure_and_straggler_reporting(self):
+        nx = self._write_stub(
+            'fail_nx.py',
+            'import sys\n'
+            'print("bad nca header")\n'
+            'sys.exit(3)\n',
+        )
+        work, logs = self.tmp / 'work', self.tmp / 'logs'
+        work.mkdir()
+        p = self.tmp / 'dlc_1.nsp'; p.write_bytes(b'dlc1')
+        prog = mock.Mock()
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'say', lambda m: None):
+            with self.assertRaisesRegex(nsp.BuildError, r'nx_extract exit code 3 on DLC index 1 \(dlc_1\.nsp\)'):
+                nsp.extract_aoc(nx, self.keys, REPO, work, APP, {'dlc': [(APP + 0x1001, 0, p)]}, logs)
+        prog.end.assert_called_with(ok=False)
+        self.assertTrue(any('bad nca header' in str(c) for c in prog.say.call_args_list))
+
+        log = logs / 'aoc_1.log'; log.write_text('straggler log line\n')
+        prog.reset_mock()
+        def raise_straggler(items, *a, **k):
+            raise nsp.proc_group.ParallelError(items[0], 0, [(1234, 'child')], 5.0, log)
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'say', lambda m: None), \
+             mock.patch.object(nsp.proc_group, 'run_parallel', side_effect=raise_straggler):
+            with self.assertRaisesRegex(nsp.BuildError, r'child \(pid 1234\) still ran 5 s later'):
+                nsp.extract_aoc(nx, self.keys, REPO, work, APP, {'dlc': [(APP + 0x1001, 0, p)]}, logs)
+        prog.end.assert_called_with(ok=False)
+
 
 if __name__ == '__main__':
     unittest.main()

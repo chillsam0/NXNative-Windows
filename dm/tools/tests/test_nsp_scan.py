@@ -269,15 +269,21 @@ class Merged(unittest.TestCase):
 
     def test_dlc_extraction_names_the_dlc(self):   # --aoc takes one DLC's data NCA by its content meta's title ID, from a merged package or a DLC NSP alike
         m = self.merged_nsp(); calls = []
-        def fake_run(cmd, log, **k): calls.append(cmd); Path(cmd[4]).parent.mkdir(parents=True, exist_ok=True); Path(cmd[4]).write_bytes(b'img')
-        with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', mock.MagicMock()):
+        def fake_run_parallel(items, jobs, make_cmd, log_path, **k):
+            for done, item in enumerate(items, 1):
+                cmd = make_cmd(item); calls.append(cmd); Path(cmd[4]).write_bytes(b'img')
+                if k.get('on_done'): k['on_done'](done)
+        with mock.patch.object(nsp.proc_group, 'run_parallel', fake_run_parallel), mock.patch.object(nsp, 'PROG', mock.MagicMock()):
             nsp.extract_aoc('nx', 'k', REPO, self.tmp / 'work', APP, {'dlc': [(APP + 0x1001, 65536, m)]}, self.tmp / 'logs')
         self.assertEqual(calls[0][-1], f'{APP + 0x1001:016x}')
 
     def test_a_programs_dlc_are_the_applications(self):   # program 1 (app + 1) asks for the application's DLC by their index from the application: DLC …1001 is 1.img, not 0.img
         m = self.merged_nsp(); made = []
-        def fake_run(cmd, log, **k): made.append(Path(cmd[4]).name); Path(cmd[4]).parent.mkdir(parents=True, exist_ok=True); Path(cmd[4]).write_bytes(b'img')
-        with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', mock.MagicMock()):
+        def fake_run_parallel(items, jobs, make_cmd, log_path, **k):
+            for done, item in enumerate(items, 1):
+                cmd = make_cmd(item); made.append(Path(cmd[4]).name); Path(cmd[4]).write_bytes(b'img')
+                if k.get('on_done'): k['on_done'](done)
+        with mock.patch.object(nsp.proc_group, 'run_parallel', fake_run_parallel), mock.patch.object(nsp, 'PROG', mock.MagicMock()):
             nsp.extract_aoc('nx', 'k', REPO, self.tmp / 'work', APP + 1, {'dlc': [(APP + 0x1001, 0, m), (APP + 0x1002, 0, m)]}, self.tmp / 'logs')
         self.assertEqual(made, ['1.img', '2.img'])
 

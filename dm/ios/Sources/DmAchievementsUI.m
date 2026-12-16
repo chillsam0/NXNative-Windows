@@ -100,8 +100,27 @@ static UIImage *ach_grayscale_image(UIImage *src) {
     return res;
 }
 
+static BOOL ach_is_safe_id(NSString *aid) {
+    if (!aid.length) return NO;
+    if ([aid isEqualToString:@"."] || [aid isEqualToString:@".."]) return NO;
+    if ([aid containsString:@".."]) return NO;
+    for (NSUInteger i = 0; i < aid.length; i++) {
+        unichar ch = [aid characterAtIndex:i];
+        BOOL ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
 static UIImage *ach_load_icon_from_dir(NSString *dir, NSString *aid, BOOL locked) {
-    if (!dir.length || !aid.length) return nil;
+    if (!dir.length || !ach_is_safe_id(aid)) return nil;
+    NSString *baseDir = [dir stringByStandardizingPath];
+    if (!baseDir.length) return nil;
+    NSString *basePrefix = [baseDir hasSuffix:@"/"] ? baseDir : [baseDir stringByAppendingString:@"/"];
+    NSString *resolvedBase = [baseDir stringByResolvingSymlinksInPath];
+    NSString *resolvedPrefix = [resolvedBase hasSuffix:@"/"] ? resolvedBase : [resolvedBase stringByAppendingString:@"/"];
+
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *names = locked
         ? @[ [NSString stringWithFormat:@"%@_locked.png", aid],
@@ -111,9 +130,12 @@ static UIImage *ach_load_icon_from_dir(NSString *dir, NSString *aid, BOOL locked
         : @[ [NSString stringWithFormat:@"%@.png", aid],
              [NSString stringWithFormat:@"%@.jpg", aid] ];
     for (NSString *fn in names) {
-        NSString *p = [dir stringByAppendingPathComponent:fn];
-        if ([fm fileExistsAtPath:p]) {
-            UIImage *img = [UIImage imageWithContentsOfFile:p];
+        NSString *p = [[baseDir stringByAppendingPathComponent:fn] stringByStandardizingPath];
+        if (![p hasPrefix:basePrefix]) continue;
+        NSString *resolvedPath = [p stringByResolvingSymlinksInPath];
+        if (![resolvedPath hasPrefix:resolvedPrefix]) continue;
+        if ([fm fileExistsAtPath:resolvedPath]) {
+            UIImage *img = [UIImage imageWithContentsOfFile:resolvedPath];
             if (img) {
                 if (locked && ![fn containsString:@"_locked."]) return ach_grayscale_image(img);
                 return img;

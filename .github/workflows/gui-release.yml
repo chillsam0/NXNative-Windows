@@ -88,6 +88,7 @@ jobs:
           BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
           APP_VERSION: ${{ steps.version.outputs.app_version }}
           MAKE_DMG: "1"
+          GUI_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.GUI_RELEASE_ED25519_PRIVATE_KEY }}
         run: |
           chmod +x gui/build_app.sh
           ./gui/build_app.sh
@@ -96,6 +97,25 @@ jobs:
           SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
           echo "dmg_path=${DMG_PATH}" >> "$GITHUB_ENV"
           echo "dmg_sha256=${SHA256}" >> "$GITHUB_ENV"
+          if [[ -n "${GUI_RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            ED25519_SIG="$(
+              DMG_SHA256="$SHA256" swift -e '
+                import CryptoKit
+                import Foundation
+                guard let keyB64 = ProcessInfo.processInfo.environment["GUI_RELEASE_ED25519_PRIVATE_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let keyData = Data(base64Encoded: keyB64),
+                      let sha = ProcessInfo.processInfo.environment["DMG_SHA256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      sha.count == 64 else {
+                    fputs("Invalid Ed25519 signing environment\n", stderr)
+                    exit(1)
+                }
+                let key = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
+                let sig = try key.signature(for: Data("nxnative-dmg-sha256:\(sha)".utf8))
+                print(sig.base64EncodedString())
+              '
+            )"
+            echo "dmg_ed25519_sig=${ED25519_SIG}" >> "$GITHUB_ENV"
+          fi
           ls -lh "$DMG_PATH"
 
       - name: Publish GitHub Release
@@ -106,6 +126,10 @@ jobs:
           BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
+          SIG_LINE=""
+          if [[ -n "${dmg_ed25519_sig:-}" ]]; then
+            SIG_LINE=$'\n'"- **Ed25519-Signature:** \`${dmg_ed25519_sig}\`"
+          fi
           NOTES="$(cat <<EOF
           Automated macOS GUI release for commit \`${SHORT_SHA}\`.
 
@@ -113,7 +137,7 @@ jobs:
 
           - **Version:** \`${APP_VERSION}\` (build \`${BUILD_NUMBER}\`)
           - **File:** \`$(basename "$dmg_path")\`
-          - **SHA-256:** \`${dmg_sha256}\`
+          - **SHA-256:** \`${dmg_sha256}\`${SIG_LINE}
 
           Open the \`.dmg\` and drag **NxNative.app** into **Applications**.
           EOF

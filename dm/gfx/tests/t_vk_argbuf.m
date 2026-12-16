@@ -246,7 +246,7 @@ static void test_t13(void) {
     uint64_t old_generation = old->gen; h_vkFreeDescriptorSets(dev, desc_pool, 1, &old); VkDescriptorSet fresh = new_set(sl);
     CHECK(fresh->gen > old_generation, "allocation assigns a fresh generation before descriptor writes");
     // Force the stale cache's address to alias this allocation, independent of the system allocator's reuse policy.
-    abuf_t *cached = &gp->ab[ST_FRAG][0]; cached->s = fresh; cached->gen = old_generation;
+    abuf_ent_t *cached = &gp->ab[ST_FRAG][0].ent[0]; cached->s = fresh; cached->gen = old_generation;
     CHECK(cached->s == fresh && cached->gen == old_generation, "reuse fixture places the fresh set behind the old generation cache key");
     fill_arrays(textures, samplers, green, sampler); write_arrays(fresh, 0, 40, textures, samplers); write_indices(fresh, 60, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, index_buffer);
     draw_set(gp, pl, fresh, rp, fb, target, 4, 4, second);
@@ -280,10 +280,10 @@ static void test_t14(void) {
     CHECK(color_at(px, 12, 1, 1, 255, 0, 0), "the first set's texture is resident for draw one");
     CHECK(color_at(px, 12, 5, 1, 0, 0, 255), "the alternating set's texture is resident for draw two");
     CHECK(color_at(px, 12, 10, 1, 255, 0, 0), "the first set is resident again for draw three");
-    abuf_t *arg = &gp->ab[ST_FRAG][0]; arg->enc_id = g_enc_id; uint64_t generation = b->gen; b->gen = generation + 1;
-    ab_encode(arg, b, &fsi, generation);
-    CHECK(arg->gen == generation, "re-encoding keeps the generation captured before encoding");
-    CHECK(arg->enc_id == 0, "re-encoding clears the previous encoder's residency mark");
+    abuf_t *arg = &gp->ab[ST_FRAG][0]; abuf_ent_t *ent = &arg->ent[1]; ent->enc_id = g_enc_id; uint64_t generation = b->gen; b->gen = generation + 1;
+    ab_encode(arg, ent, b, &fsi, generation);
+    CHECK(ent->gen == generation, "re-encoding keeps the generation captured before encoding");
+    CHECK(ent->enc_id == 0, "re-encoding clears the previous encoder's residency mark");
 }
 
 static void test_t15(void) {
@@ -392,7 +392,7 @@ static void test_t18(void) {
     CHECK(h_vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS, "lifetime command buffer submitted");
     CHECK(h_vkFreeDescriptorSets(dev, desc_pool, 1, &set) == VK_SUCCESS, "descriptor-set references released after encoding");
     h_vkDestroyImageView(dev, view, NULL); h_vkDestroyImage(dev, image, NULL); h_vkDestroySampler(dev, sampler, NULL);
-    CHECK(gp->ab[ST_FRAG][0].keep.count == 2, "the argument buffer alone keeps its unique texture and sampler wrapper");
+    CHECK(gp->ab[ST_FRAG][0].ent[0].keep.count == 2, "the argument buffer alone keeps its unique texture and sampler wrapper");
     CHECK(h_vkQueueWaitIdle(queue) == VK_SUCCESS, "GPU completes after the sampled objects and set are destroyed");
     uint8_t px[64]; read_image(target, 4, 4, px); int ok = 1;
     for (int i = 0; i < 16; i++) ok &= color_at(px, 4, i % 4, i / 4, 0, 255, 255);
@@ -594,6 +594,125 @@ static void test_resource_25_sampler(void) {
     free(fsi.res); lib = previous;
 }
 
+static void test_ab_lru_cache(void) {
+    // Bounded LRU cache per argument-buffer slot: alternating sets hit after warmup, descriptor updates invalidate in place, and >AB_CACHE_CAP sets evict LRU cleanly.
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 40, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {40, VK_DESCRIPTOR_TYPE_SAMPLER, 20, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+    };
+    VkDescriptorSetLayout sl = new_layout(bindings, 2);
+    VkPushConstantRange pc = {.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 4};
+    VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sl,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+    VkPipelineLayout pl = NULL; CHECK(h_vkCreatePipelineLayout(dev, &plci, NULL, &pl) == VK_SUCCESS, "LRU cache pipeline layout created");
+    static const shinfo vsi = {.key = "1000000000000030"};
+    static shres fsi_res[] = {{'T', 0, 0, 40, 0, 0}, {'S', 0, 0, 20, 40, 40}, {'p', 0, 1, 1, 0}};
+    static const shinfo fsi = {.key = "1000000000000031", .frag = 1, .nres = 3, .res = fsi_res};
+    VkRenderPass rp = color_pass(VK_FORMAT_R8G8B8A8_UNORM);
+    VkImage target = new_img(VK_FORMAT_R8G8B8A8_UNORM, 12, 4, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = new_fb(rp, new_view(target, VK_FORMAT_R8G8B8A8_UNORM), 12, 4);
+    VkPipeline gp = graphics_pipe(rp, pl, module("k_fullscreen_vs", vsi.key, &vsi), module("k_arg_area_fs", fsi.key, &fsi), 12, 4);
+    CHECK(gp->ab[ST_VERT][0].ent == NULL && gp->ab[ST_FRAG][0].ent != NULL, "cache entries allocate only for active argument-buffer slots");
+
+    VkImageView colors[4] = {
+        color_view(255, 0, 0, 255), color_view(0, 255, 0, 255),
+        color_view(0, 0, 255, 255), color_view(255, 255, 0, 255),
+    };
+    VkImageView cyan = color_view(0, 255, 255, 255);
+    VkSampler sampler = new_sampler();
+    VkImageView tex[40]; VkSampler smp[20];
+    enum { N_ALT = 4, N_TOTAL = AB_CACHE_CAP + 4 };
+    VkDescriptorSet sets[N_TOTAL];
+    for (int i = 0; i < N_TOTAL; i++) {
+        sets[i] = new_set(sl);
+        fill_arrays(tex, smp, colors[i % 4], sampler);
+        write_arrays(sets[i], 0, 40, tex, smp);
+    }
+
+    // 1. Alternating N <= AB_CACHE_CAP sets hits after warmup within an encoder and across encoders.
+    uint64_t enc0 = g_n_ab_enc, res0 = g_n_ab_res;
+    VkCommandBuffer cb = new_cb(); begin_pass(cb, rp, fb, 12, 4); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    for (int i = 0; i < 12; i++) {
+        uint32_t area = (uint32_t)(i % 3);
+        h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[i % N_ALT], 0, NULL);
+        h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area, &area);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    h_vkCmdEndRenderPass(cb); run(cb);
+    CHECK(g_n_ab_enc - enc0 == N_ALT, "alternating %d sets encodes once per set during warmup (got %llu)", N_ALT, (unsigned long long)(g_n_ab_enc - enc0));
+    CHECK(g_n_ab_res - res0 == N_ALT, "alternating %d sets marks residency once per set per encoder (got %llu)", N_ALT, (unsigned long long)(g_n_ab_res - res0));
+
+    uint64_t enc1 = g_n_ab_enc, res1 = g_n_ab_res;
+    cb = new_cb(); begin_pass(cb, rp, fb, 12, 4); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    for (int i = 0; i < 12; i++) {
+        uint32_t area = (uint32_t)(i % 3);
+        h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[i % N_ALT], 0, NULL);
+        h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area, &area);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    h_vkCmdEndRenderPass(cb); run(cb);
+    CHECK(g_n_ab_enc == enc1, "second encoder reuses all %d cached argument buffers without re-encoding", N_ALT);
+    CHECK(g_n_ab_res - res1 == N_ALT, "second encoder marks residency once per cached set (got %llu)", (unsigned long long)(g_n_ab_res - res1));
+    uint8_t px[12 * 4 * 4]; read_image(target, 12, 4, px);
+    CHECK(color_at(px, 12, 1, 1, 0, 255, 0) && color_at(px, 12, 5, 1, 0, 0, 255) && color_at(px, 12, 10, 1, 255, 255, 0),
+          "cached alternating draws sample each set's own texture");
+
+    // 2. vkUpdateDescriptorSets invalidates stale entries via g_set_gen and reuses the entry in place.
+    fill_arrays(tex, smp, cyan, sampler); write_arrays(sets[0], 0, 40, tex, smp);
+    uint64_t enc2 = g_n_ab_enc;
+    cb = new_cb(); begin_pass(cb, rp, fb, 12, 4); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    uint32_t area0 = 0;
+    h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[0], 0, NULL);
+    h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+    h_vkCmdDraw(cb, 3, 1, 0, 0); h_vkCmdEndRenderPass(cb); run(cb);
+    CHECK(g_n_ab_enc == enc2 + 1, "updating a cached descriptor set triggers one re-encode");
+    read_image(target, 12, 4, px);
+    CHECK(color_at(px, 12, 1, 1, 0, 255, 255), "re-encoded set samples the updated cyan texture");
+    int occupied = 0, matches = 0;
+    for (int i = 0; i < AB_CACHE_CAP; i++) {
+        if (gp->ab[ST_FRAG][0].ent[i].s) occupied++;
+        if (gp->ab[ST_FRAG][0].ent[i].s == sets[0]) matches++;
+    }
+    CHECK(occupied == N_ALT && matches == 1, "stale-generation update reuses its cache slot in place (%d occupied, %d matches)", occupied, matches);
+
+    // 3. More than AB_CACHE_CAP sets evict the least-recently-used entry cleanly.
+    cb = new_cb(); begin_pass(cb, rp, fb, 12, 4); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    for (int i = 0; i < AB_CACHE_CAP; i++) {
+        h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[i], 0, NULL);
+        h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    // Touch sets[0] so sets[1] is now the least-recently-used entry.
+    h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[0], 0, NULL);
+    h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+    h_vkCmdDraw(cb, 3, 1, 0, 0);
+    // Bind sets[AB_CACHE_CAP], which must evict sets[1] while keeping sets[0] hot.
+    h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[AB_CACHE_CAP], 0, NULL);
+    h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+    h_vkCmdDraw(cb, 3, 1, 0, 0);
+    h_vkCmdEndRenderPass(cb); run(cb);
+    int has0 = 0, has1 = 0;
+    for (int i = 0; i < AB_CACHE_CAP; i++) {
+        if (gp->ab[ST_FRAG][0].ent[i].s == sets[0]) has0++;
+        if (gp->ab[ST_FRAG][0].ent[i].s == sets[1]) has1++;
+    }
+    CHECK(has0 == 1 && has1 == 0, "LRU eviction keeps touched sets[0] and evicts least-recently-used sets[1]");
+    uint64_t enc3 = g_n_ab_enc;
+    cb = new_cb(); begin_pass(cb, rp, fb, 12, 4); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[0], 0, NULL);
+    h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+    h_vkCmdDraw(cb, 3, 1, 0, 0);
+    for (int i = AB_CACHE_CAP + 1; i < N_TOTAL; i++) {
+        h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[i], 0, NULL);
+        h_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof area0, &area0);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    h_vkCmdEndRenderPass(cb); run(cb);
+    CHECK(g_n_ab_enc == enc3 + (N_TOTAL - (AB_CACHE_CAP + 1)), "sets[0] hits while the remaining %d sets beyond capacity encode cleanly", N_TOTAL - (AB_CACHE_CAP + 1));
+    h_vkDestroyPipeline(dev, gp, NULL);
+    CHECK(h_vkFreeDescriptorSets(dev, desc_pool, N_TOTAL, sets) == VK_SUCCESS, "all LRU test descriptor sets freed");
+}
+
 int main(void) {
     dev = &g_device; queue = &g_queue;
     @autoreleasepool {
@@ -621,7 +740,7 @@ int main(void) {
         VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 128}; h_vkCreateDescriptorPool(dev, &dpci, NULL, &desc_pool);
         test_t11(); test_t12(); test_t13(); test_t14(); test_t15(); test_t16(); test_t17(); test_t18();
         test_descriptor_generations(); test_tier1_refusal(); test_ab_init_refusal();
-        test_resource_table(); test_resource_25_sampler();
+        test_resource_table(); test_resource_25_sampler(); test_ab_lru_cache();
     }
     printf("Vulkan argument buffers: %d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -740,24 +740,64 @@ def decompress_nsz(nsp_dir, app, fam, keys, env, work=None):
     if nsz[0] != sys.executable: keys_opt = ['--keys', keys.resolve()]   # a standalone nsz looks for keys beside itself, not in cwd: it takes them by --keys (nsz_command)
     out = (work or nsp_dir.absolute() / f'{app:016X}_build') / 'nsp'; logs, tmp = out.parent / 'logs', out / 'partial'
     PROG.plan(1); PROG.stage('decompress NSZ', done=0, total=len(todo))
-    conv, made = {}, 0
-    for i, p in enumerate(todo):
+    conv, pending = {}, []
+    for p in todo:
         dst = out / (p.stem + COMPRESSED[p.suffix.lower()]); keyfile = dst.with_name(dst.name + '.key')
         st = p.stat(); key = fingerprint(p.name, st.st_size, st.st_mtime_ns)
         if not (dst.is_file() and reused(keyfile, key) is not None):
-            PROG.set(done=i, step=p.name)
-            rmtree(tmp); tmp.mkdir(parents=True); keyfile.unlink(missing_ok=True)   # the stale output stays until the new one replaces it (swap_in)
-            log = logs / f'nsz_{p.stem}.log'
-            try:
-                # nsz 4.6.1 loads keys.txt beside argv[0] at import time; with argv[0] = 'nsz' that is cwd. That release has no --keys option.
-                try: (tmp / 'keys.txt').symlink_to(keys.resolve())
-                except OSError: shutil.copyfile(keys, tmp / 'keys.txt')   # Windows without Developer Mode or filesystems without symlinks: a copy in the scratch folder, removed with it
-                run([*nsz, *keys_opt, '-D', '-o', tmp, nsz_source(p, tmp)], log, env=env, cwd=tmp)
-                if not (tmp / dst.name).is_file(): raise BuildError(f'nsz made no {dst.name} (full output: {log})')
-                swap_in(tmp / dst.name, dst)
-            finally: rmtree(tmp)
-            keyfile.write_text(key + '\n'); made += 1
+            pending.append((p, dst, keyfile, key))
         conv[p] = dst
+    made = 0
+    if pending:
+        reused_count = len(todo) - len(pending)
+        PROG.set(done=reused_count, step=pending[0][0].name if len(pending) == 1 else f'{len(pending)} files')
+        rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
+        resolved_keys = keys.resolve()
+        jobs_info = {}
+        try:
+            for i, (p, dst, keyfile, key) in enumerate(pending):
+                keyfile.unlink(missing_ok=True)   # the stale output stays until the new one replaces it (swap_in)
+                item_tmp = (tmp / str(i)).absolute()
+                item_tmp.mkdir()
+                # nsz 4.6.1 loads keys.txt beside argv[0] at import time; with argv[0] = 'nsz' that is cwd. That release has no --keys option.
+                try: (item_tmp / 'keys.txt').symlink_to(resolved_keys)
+                except OSError: shutil.copyfile(resolved_keys, item_tmp / 'keys.txt')   # Windows without Developer Mode or filesystems without symlinks: a copy in the scratch folder, removed with it
+                src = nsz_source(p, item_tmp)
+                log = logs / f'nsz_{p.stem}.log'
+                jobs_info[p] = (dst, keyfile, key, item_tmp, src, log)
+            cores = max(2, os.cpu_count() or 4)
+            try:
+                proc_group.run_parallel(
+                    [p for p, _, _, _ in pending], cores,
+                    lambda p: [*nsz, *keys_opt, '-D', '-o', jobs_info[p][3], jobs_info[p][4]],
+                    lambda p: jobs_info[p][5],
+                    env=env,
+                    make_cwd=lambda p: jobs_info[p][3],
+                    tool='nsz',
+                    on_done=lambda done: PROG.set(done=reused_count + done),
+                    poll=0.02,
+                )
+            except proc_group.ParallelError as e:
+                PROG.end(ok=False)
+                try:
+                    with open(e.log, errors='replace') as lf: tail = ''.join(collections.deque(lf, maxlen=40)).rstrip('\n')
+                except OSError:
+                    tail = ''
+                PROG.say(f'---- last lines of {e.log} ----\n' + tail)
+                why = (f'nsz exit code {e.returncode} on {e.item.name}' if e.returncode
+                       else f'nsz exited on {e.item.name}, but {proc_group.describe(e.stragglers)} still ran {e.drain:g} s later and was stopped: what it writes may be incomplete')
+                raise BuildError(f'{why} (full output: {e.log})') from None
+            for p, dst, keyfile, key in pending:
+                item_tmp, log = jobs_info[p][3], jobs_info[p][5]
+                if not (item_tmp / dst.name).is_file():
+                    PROG.end(ok=False)
+                    raise BuildError(f'nsz made no {dst.name} (full output: {log})')
+            for p, dst, keyfile, key in pending:
+                item_tmp = jobs_info[p][3]
+                swap_in(item_tmp / dst.name, dst)
+                keyfile.write_text(key + '\n'); made += 1
+        finally:
+            rmtree(tmp)
     PROG.end(f'{made} converted, {len(todo) - made} reused ({out})')
     c = lambda p: conv.get(p, p)
     return {'base': c(fam['base']), 'base_version': fam['base_version'], 'updates': [(v, c(p)) for v, p in fam['updates']], 'dlc': [(t, v, c(p)) for t, v, p in fam['dlc']]}
@@ -2133,11 +2173,33 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
     if dst.is_dir() and (note := reused(kf, fingerprint(key, ('stat', dst)))) is not None:
         PROG.end(f'{note}, reused (inputs unchanged)'); return dst
     rmtree(kf)
-    for i, (tid, (_, p)) in enumerate(sorted(best.items())):
+    items = sorted(best.items())
+    tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
+    PROG.set(step='extracting', done=0, total=len(items), unit='DLC')
+    for tid, (_, p) in items:
+        say(f'DLC index {tid - base - 0x1000}: {p.name}')
+    cores = max(2, os.cpu_count() or 4)
+    try:
+        proc_group.run_parallel(
+            items, cores,
+            lambda item: [nx, keys, '--aoc', item[1][1], tmp / f'{item[0] - base - 0x1000}.img', '--romfs-image', f'{item[0]:016x}'],   # the DLC by its content meta's title ID: a merged package holds several
+            lambda item: logs / f'aoc_{item[0] - base - 0x1000}.log',
+            tool='nx_extract',
+            on_done=lambda done: PROG.set(done=done),
+            poll=0.02,
+        )
+    except proc_group.ParallelError as e:
+        PROG.end(ok=False)
+        try:
+            with open(e.log, errors='replace') as lf: tail = ''.join(collections.deque(lf, maxlen=40)).rstrip('\n')
+        except OSError:
+            tail = ''
+        PROG.say(f'---- last lines of {e.log} ----\n' + tail)
+        tid, (_, p) = e.item
         idx = tid - base - 0x1000
-        PROG.set(step='extracting', done=i, total=len(best), unit='DLC')
-        say(f'DLC index {idx}: {p.name}')
-        run([nx, keys, '--aoc', p, tmp / f'{idx}.img', '--romfs-image', f'{tid:016x}'], logs / f'aoc_{idx}.log')   # the DLC by its content meta's title ID: a merged package holds several
+        why = (f'nx_extract exit code {e.returncode} on DLC index {idx} ({p.name})' if e.returncode
+               else f'nx_extract exited on DLC index {idx} ({p.name}), but {proc_group.describe(e.stragglers)} still ran {e.drain:g} s later and was stopped: what it writes may be incomplete')
+        raise BuildError(f'{why} (full output: {e.log})') from None
     swap_in(tmp, dst)
     kf.write_text(f'{fingerprint(key, ("stat", dst))}\n{len(best)} DLC\n')
     PROG.end(f'{len(best)} DLC')

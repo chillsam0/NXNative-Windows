@@ -164,6 +164,7 @@ static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER, g_done_mu = PTHREAD_MU
 static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_n_draw, g_n_pass, g_n_submit, g_n_copy, g_n_pso, g_n_disp, g_n_skip, g_n_skip_disp, g_n_comp_enc, g_mem_bytes;   // skipped draws / dispatches, and compute encoders created
 static _Atomic uint64_t g_n_resume;   // render encoders that resumed a split pass (t_vk_fan)
+static _Atomic uint64_t g_n_ab_enc, g_n_ab_res;   // argument-buffer encodes and useResources residency calls (t_vk_argbuf)
 static _Atomic uint32_t g_fan_pipes;   // triangle-fan pipelines created: until there is one, no command buffer is scanned for fans (fan_prepare)
 static pthread_mutex_t g_ab_sampler_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSUInteger g_ab_sampler_count;
@@ -583,9 +584,11 @@ struct VkPipelineLayout_T { uint32_t nset, pc_size; VkDescriptorSetLayout set[8]
 typedef struct { VkFormat fmt; VkAttachmentLoadOp load, sload; VkAttachmentStoreOp store, sstore; } ratt;
 struct VkRenderPass_T { uint32_t natt, ncol; ratt att[16]; int col[8], res[8], depth; };
 struct VkFramebuffer_T { uint32_t n, w, h, layers; VkImageView v[16]; };
-// Each stage's argument buffer is encoded from one set; keep its resources alive and resident once per encoder.
-typedef struct { uint8_t slot, set; __strong id<MTLArgumentEncoder> enc; VkDescriptorSet s; uint64_t gen, enc_id; __strong id<MTLBuffer> buf; __strong NSArray *keep;
-                 __unsafe_unretained id<MTLResource> *ro, *rw; uint32_t nro, nrw; } abuf_t;
+// Each stage's argument buffer slot holds a small bounded LRU cache of encoded sets; keep each entry's resources alive and resident once per encoder.
+enum { AB_CACHE_CAP = 32 };
+typedef struct { VkDescriptorSet s; uint64_t gen, enc_id, lru; __strong id<MTLBuffer> buf; __strong NSArray *keep;
+                 __unsafe_unretained id<MTLResource> *ro, *rw; uint32_t nro, nrw; } abuf_ent_t;
+typedef struct { uint8_t slot, set; __strong id<MTLArgumentEncoder> enc; uint64_t lru_tick; abuf_ent_t *ent; } abuf_t;
 // VK_EXT_extended_dynamic_state: all twelve dynamic states of the extension, applied directly on Metal without pipeline-state variants
 enum {
     EDS_CULL     = 1u << 0,
@@ -629,6 +632,7 @@ struct VkPipeline_T {
     int has_depth, has_stencil, dtest, dwrite; MTLCompareFunction dcmp;
     int dyn_sref, dyn_smask, stencil; VkStencilOpState sf, sb; __strong id<MTLDepthStencilState> dss_dyn;
 };
+static void *zalloc(size_t n) { void *p = calloc(1, n); if (!p) die("[vk] out of memory %zu", n); return p; }
 static int ab_init(VkPipeline p, int st, id<MTLFunction> fn, const shinfo *si) {
     if (!fn || !si) return 1;
     for (int i = 0; i < si->nres; i++) {
@@ -639,13 +643,27 @@ static int ab_init(VkPipeline p, int st, id<MTLFunction> fn, const shinfo *si) {
         if (k == 2) { RED1("shader %s: more than 2 argument buffers", si->key); return 0; }
         abuf_t *a = &p->ab[st][k]; a->slot = r->slot; a->set = r->set; a->enc = [fn newArgumentEncoderWithBufferIndex:r->slot];
         if (!a->enc) { RED1("shader %s: no argument encoder for buffer %u", si->key, r->slot); return 0; }
+        a->ent = zalloc(AB_CACHE_CAP * sizeof *a->ent);
         p->nab[st]++;
     }
     return 1;
 }
+static void ab_ent_clear(abuf_ent_t *e) {
+    e->s = NULL; e->gen = 0; e->enc_id = 0; e->lru = 0;
+    e->buf = nil; e->keep = nil; e->nro = e->nrw = 0;
+}
 static void ab_free(VkPipeline p) {
     for (int st = 0; st < ST_COUNT; st++)
-        for (int k = 0; k < 2; k++) { abuf_t *a = &p->ab[st][k]; a->enc = nil; a->buf = nil; a->keep = nil; free(a->ro); free(a->rw); a->ro = a->rw = NULL; }
+        for (int k = 0; k < 2; k++) {
+            abuf_t *a = &p->ab[st][k]; a->enc = nil; a->lru_tick = 0;
+            if (a->ent) {
+                for (int i = 0; i < AB_CACHE_CAP; i++) {
+                    abuf_ent_t *e = &a->ent[i];
+                    e->buf = nil; e->keep = nil; free(e->ro); free(e->rw); e->ro = e->rw = NULL;
+                }
+                free(a->ent); a->ent = NULL;
+            }
+        }
 }
 static int argbuf_ok(const shinfo *si) {
     if (!si) return 1;
@@ -668,8 +686,6 @@ struct VkCommandBuffer_T {
     recorded_set sets[2][8];
 };
 struct VkSwapchainKHR_T { uint32_t n, next; VkImage img[4]; uint64_t ticket[4]; uint8_t held[4]; pthread_mutex_t mu; pthread_cond_t cv; };
-
-static void *zalloc(size_t n) { void *p = calloc(1, n); if (!p) die("[vk] out of memory %zu", n); return p; }
 
 // ---------- Instance and physical device ----------
 static VkResult fill_names(const char *const *names, uint32_t n, uint32_t *count, VkExtensionProperties *p) {
@@ -2577,10 +2593,11 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
     }
 }
-static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
-    a->buf = [g_dev newBufferWithLength:umax(16, (uint32_t)a->enc.encodedLength) options:MTLResourceStorageModeShared];
-    if (!a->buf) { RED1("cannot allocate an argument buffer for shader %s", si->key); return 0; }
-    [a->enc setArgumentBuffer:a->buf offset:0];
+static int ab_encode(abuf_t *a, abuf_ent_t *e, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
+    g_n_ab_enc++;
+    e->buf = [g_dev newBufferWithLength:umax(16, (uint32_t)a->enc.encodedLength) options:MTLResourceStorageModeShared];
+    if (!e->buf) { RED1("cannot allocate an argument buffer for shader %s", si->key); ab_ent_clear(e); return 0; }
+    [a->enc setArgumentBuffer:e->buf offset:0];
     NSMutableOrderedSet *ro = [NSMutableOrderedSet orderedSet], *rw = [NSMutableOrderedSet orderedSet], *samplers = [NSMutableOrderedSet orderedSet];
     const struct VkDescriptorSetLayout_T *L = ds->L;
     for (int i = 0; i < si->nres; i++) {
@@ -2589,28 +2606,42 @@ static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t g
         if (bi < 0 || !L->b[bi].count) { RED1("shader %s: argument buffer member %u.%u is not in the bound set's layout", si->key, r->set, r->binding); continue; }
         const lbind *lb = &L->b[bi]; uint32_t n = umin(r->count, lb->count);
         for (uint32_t k = 0; k < n; k++) {
-            const desc_t *e = &ds->d[lb->base + k]; NSUInteger aid = r->arg_id + k;
+            const desc_t *d = &ds->d[lb->base + k]; NSUInteger aid = r->arg_id + k;
             switch (r->kind) {
-                case 'T': [a->enc setTexture:e->tex atIndex:aid]; if (e->tex) [(e->tex.usage & MTLTextureUsageShaderWrite ? rw : ro) addObject:e->tex]; break;
+                case 'T': [a->enc setTexture:d->tex atIndex:aid]; if (d->tex) [(d->tex.usage & MTLTextureUsageShaderWrite ? rw : ro) addObject:d->tex]; break;
                 case 'S': {
-                    id<MTLSamplerState> state = e->smp ? [e->smp argumentSampler] : nil; if (e->smp && !state) return 0;
-                    [a->enc setSamplerState:state atIndex:aid]; if (e->smp) [samplers addObject:e->smp]; break;
+                    id<MTLSamplerState> state = d->smp ? [d->smp argumentSampler] : nil; if (d->smp && !state) { ab_ent_clear(e); return 0; }
+                    [a->enc setSamplerState:state atIndex:aid]; if (d->smp) [samplers addObject:d->smp]; break;
                 }
-                default: [a->enc setBuffer:e->buf offset:e->off atIndex:aid]; if (e->buf) [(r->kind == 'B' ? rw : ro) addObject:e->buf]; break;   // U, B: the dynamic offset is added in the shader
+                default: [a->enc setBuffer:d->buf offset:d->off atIndex:aid]; if (d->buf) [(r->kind == 'B' ? rw : ro) addObject:d->buf]; break;   // U, B: the dynamic offset is added in the shader
             }
         }
     }
-    a->keep = [[ro.array arrayByAddingObjectsFromArray:rw.array] arrayByAddingObjectsFromArray:samplers.array];
-    a->nro = (uint32_t)ro.count; a->nrw = (uint32_t)rw.count;
-    __unsafe_unretained id<MTLResource> *ro_ptr = (__unsafe_unretained id<MTLResource> *)realloc(a->ro, umax(1, a->nro) * sizeof *a->ro);
+    e->keep = [[ro.array arrayByAddingObjectsFromArray:rw.array] arrayByAddingObjectsFromArray:samplers.array];
+    e->nro = (uint32_t)ro.count; e->nrw = (uint32_t)rw.count;
+    __unsafe_unretained id<MTLResource> *ro_ptr = (__unsafe_unretained id<MTLResource> *)realloc(e->ro, umax(1, e->nro) * sizeof *e->ro);
     if (!ro_ptr) die("[vk] out of memory");
-    a->ro = ro_ptr;
-    __unsafe_unretained id<MTLResource> *rw_ptr = (__unsafe_unretained id<MTLResource> *)realloc(a->rw, umax(1, a->nrw) * sizeof *a->rw);
+    e->ro = ro_ptr;
+    __unsafe_unretained id<MTLResource> *rw_ptr = (__unsafe_unretained id<MTLResource> *)realloc(e->rw, umax(1, e->nrw) * sizeof *e->rw);
     if (!rw_ptr) die("[vk] out of memory");
-    a->rw = rw_ptr;
-    for (uint32_t i = 0; i < a->nro; i++) a->ro[i] = ro[i];
-    for (uint32_t i = 0; i < a->nrw; i++) a->rw[i] = rw[i];
-    a->s = ds; a->gen = gen; a->enc_id = 0; return 1;
+    e->rw = rw_ptr;
+    for (uint32_t i = 0; i < e->nro; i++) e->ro[i] = ro[i];
+    for (uint32_t i = 0; i < e->nrw; i++) e->rw[i] = rw[i];
+    e->s = ds; e->gen = gen; e->enc_id = 0; return 1;
+}
+static abuf_ent_t *ab_lookup(abuf_t *a, VkDescriptorSet ds, uint64_t gen, int *hit) {
+    if (!a->ent) { *hit = 0; return NULL; }
+    abuf_ent_t *victim = NULL;
+    for (int i = 0; i < AB_CACHE_CAP; i++) {
+        abuf_ent_t *e = &a->ent[i];
+        if (e->s == ds) { *hit = (e->gen == gen && e->buf != nil); return e; }
+        if (!e->s || !e->buf) {
+            if (!victim || (victim->s && victim->buf)) victim = e;
+        } else if (!victim || ((victim->s && victim->buf) && e->lru < victim->lru)) {
+            victim = e;
+        }
+    }
+    *hit = 0; return victim;
 }
 static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a stage's argument buffers and the dynamic offsets of the buffers in them
     if (!si || !p->nab[st]) return 1;
@@ -2620,18 +2651,20 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
         if (!ds) { RED1("shader %s: set %u (an argument buffer) is not bound", si->key, a->set); return 0; }
         // Use the same generation for the cache lookup and re-encoding. A new generation invalidates the cached
         // argument buffer when descriptors change or an allocation reuses a set address.
-        uint64_t gen = ds->gen;
-        if ((a->s != ds || a->gen != gen || !a->buf) && !ab_encode(a, ds, si, gen)) return 0;
-        put_buf(s, st, a->buf, 0, a->slot);
-        if (a->enc_id == s->enc_id) continue;
-        a->enc_id = s->enc_id;
+        uint64_t gen = ds->gen; int hit = 0;
+        abuf_ent_t *e = ab_lookup(a, ds, gen, &hit);
+        if (!e || (!hit && !ab_encode(a, e, ds, si, gen))) return 0;
+        e->lru = ++a->lru_tick;
+        put_buf(s, st, e->buf, 0, a->slot);
+        if (e->enc_id == s->enc_id) continue;
+        e->enc_id = s->enc_id;
         if (compute_encoder_stage(st)) {
-            if (a->nro) [s->ce useResources:a->ro count:a->nro usage:MTLResourceUsageRead];
-            if (a->nrw) [s->ce useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            if (e->nro) { [s->ce useResources:e->ro count:e->nro usage:MTLResourceUsageRead]; g_n_ab_res++; }
+            if (e->nrw) { [s->ce useResources:e->rw count:e->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite]; g_n_ab_res++; }
         } else {
             MTLRenderStages rs = st == ST_FRAG ? MTLRenderStageFragment : MTLRenderStageVertex;
-            if (a->nro) [s->re useResources:a->ro count:a->nro usage:MTLResourceUsageRead stages:rs];
-            if (a->nrw) [s->re useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:rs];
+            if (e->nro) { [s->re useResources:e->ro count:e->nro usage:MTLResourceUsageRead stages:rs]; g_n_ab_res++; }
+            if (e->nrw) { [s->re useResources:e->rw count:e->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:rs]; g_n_ab_res++; }
         }
     }
     uint32_t off[32] = {0}; int q = -1, n = 0;

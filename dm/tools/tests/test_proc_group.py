@@ -513,6 +513,91 @@ class ParallelRewrite(Tree):
         self.assertEqual(len(opened), 2)
         self.assertTrue(all(f.closed for f in opened))
 
+    def test_run_parallel_make_cwd_runs_each_item_in_its_own_dir(self):
+        dirs = {name: self.dir / f'cwd_{name}' for name in ('a', 'b', 'c')}
+        for d in dirs.values(): d.mkdir()
+        proc_group.run_parallel(
+            list(dirs), 3,
+            lambda _: [sys.executable, '-c', 'import os; print(os.getcwd())'],
+            lambda x: self.dir / f'cwd_{x}.log',
+            make_cwd=lambda x: dirs[x],
+            poll=0.02,
+        )
+        for name, d in dirs.items():
+            self.assertEqual(Path((self.dir / f'cwd_{name}.log').read_text().strip()).resolve(), d.resolve())
+
+    def test_run_parallel_make_cwd_failure_reaps_started_group_and_closes_logs(self):
+        opened, real_open, pids = [], open, []
+        def track_open(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            opened.append(fh)
+            return fh
+        d = self.dir / 'cwd_a'; d.mkdir()
+        def make_cwd(item):
+            if item == 'a': return d
+            pids.append(self.wait_ready())
+            raise RuntimeError('cwd boom')
+        with mock.patch.object(proc_group, 'open', create=True, side_effect=track_open):
+            with self.assertRaisesRegex(RuntimeError, 'cwd boom'):
+                proc_group.run_parallel(
+                    ['a', 'b'], 2,
+                    lambda _: self.cmd('--child', 'ignore', fifo=True),
+                    lambda x: self.dir / f'cwd_fail_{x}.log',
+                    make_cwd=make_cwd,
+                    poll=0.02,
+                )
+        w, c = pids[0]
+        self.assert_gone(w, c)
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(all(f.closed for f in opened))
+
+    def test_run_parallel_speedup_with_fast_poll(self):
+        items = [f'j{i}' for i in range(4)]
+        t0 = time.monotonic()
+        proc_group.run_parallel(
+            items, 4,
+            lambda x: [sys.executable, '-c', f'import time; time.sleep(0.2); print({x!r})'],
+            lambda x: self.dir / f'fast_{x}.log',
+            poll=0.02,
+        )
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.7, f'expected parallel speedup over ~0.8s serial, took {dt:.3f}s')
+        for x in items:
+            self.assertEqual((self.dir / f'fast_{x}.log').read_text().strip(), x)
+
+    def test_run_parallel_failure_reaps_siblings_with_make_cwd(self):
+        dirs = {name: self.dir / f'sig_{name}' for name in ('slow', 'fail')}
+        for d in dirs.values(): d.mkdir()
+        opened, real_open, pids = [], open, []
+        def track_open(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            opened.append(fh)
+            return fh
+        sigs, orig_stop_all = [], proc_group.stop_all
+        def spy_stop_all(groups, sig=signal.SIGTERM):
+            if groups: sigs.append(sig)
+            return orig_stop_all(groups, sig)
+        def make_cmd(item):
+            if item == 'slow':
+                return self.cmd('--child', 'ignore', fifo=True)
+            pids.append(self.wait_ready())
+            return [sys.executable, '-c', 'import sys; sys.exit(4)']
+        with mock.patch.object(proc_group, 'open', create=True, side_effect=track_open), \
+             mock.patch.object(proc_group, 'stop_all', side_effect=spy_stop_all):
+            with self.assertRaises(proc_group.ParallelError) as ctx:
+                proc_group.run_parallel(
+                    ['slow', 'fail'], 2, make_cmd,
+                    lambda x: self.dir / f'sig_{x}.log',
+                    make_cwd=lambda x: dirs[x],
+                    poll=0.02,
+                )
+        self.assertEqual(ctx.exception.item, 'fail')
+        self.assertEqual(ctx.exception.returncode, 4)
+        self.assertEqual(sigs, [signal.SIGTERM])
+        w, c = pids[0]
+        self.assert_gone(w, c)
+        self.assertTrue(opened and all(f.closed for f in opened))
+
 
 def proc_status(pid):   # a process's state from its proc_bsdinfo: gone, zombie, stopped or running
     info = ctypes.create_string_buffer(136)

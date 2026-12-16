@@ -10,6 +10,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
     public let downloadURL: URL
     public let htmlURL: URL
     public let expectedSHA256: String?
+    public let expectedSignatureBase64: String?
     public let sizeBytes: Int64?
     public let publishedAt: String?
     public let notes: String
@@ -22,6 +23,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
         downloadURL: URL,
         htmlURL: URL,
         expectedSHA256: String? = nil,
+        expectedSignatureBase64: String? = nil,
         sizeBytes: Int64? = nil,
         publishedAt: String? = nil,
         notes: String = ""
@@ -33,6 +35,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
         self.downloadURL = downloadURL
         self.htmlURL = htmlURL
         self.expectedSHA256 = expectedSHA256
+        self.expectedSignatureBase64 = expectedSignatureBase64
         self.sizeBytes = sizeBytes
         self.publishedAt = publishedAt
         self.notes = notes
@@ -76,6 +79,7 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
     case networkFailure(String)
     case invalidResponse(String)
     case checksumMismatch(expected: String, actual: String)
+    case signatureVerificationFailed(String)
     case mountFailed(String)
     case invalidAppBundle(String)
     case stageFailed(String)
@@ -86,6 +90,8 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
         case .invalidResponse(let detail): return "Unexpected release data: \(detail)"
         case .checksumMismatch(let expected, let actual):
             return "Downloaded DMG failed SHA-256 verification (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+        case .signatureVerificationFailed(let detail):
+            return "Update signature verification failed: \(detail)"
         case .mountFailed(let detail): return "Could not mount update DMG: \(detail)"
         case .invalidAppBundle(let detail): return "Update DMG does not contain a valid NxNative.app: \(detail)"
         case .stageFailed(let detail): return "Could not prepare update: \(detail)"
@@ -99,6 +105,72 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
 public enum AppUpdater {
     public static let defaultReleasesURL = URL(string: "https://api.github.com/repos/seedds/nxnative/releases?per_page=10")!
     public static let expectedBundleID = "org.nxnative.gui"
+    public static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
+    public static let allowedReleasePageHosts: Set<String> = ["github.com"]
+    /// Optional Base64-encoded 32-byte raw Ed25519 public key used to verify detached DMG release signatures.
+    /// Set this to the matching public key once `GUI_RELEASE_ED25519_PRIVATE_KEY` is configured in GitHub Actions.
+    public static let pinnedReleasePublicKeyBase64: String? = nil
+
+    /// Returns true if `url` is an HTTPS URL pointing to a trusted GitHub release download host.
+    public static func isAllowedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedDownloadHosts.contains(host),
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443 else {
+            return false
+        }
+        return true
+    }
+
+    /// Returns true if `url` is an HTTPS URL pointing to `github.com`.
+    public static func isAllowedReleasePageURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedReleasePageHosts.contains(host),
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443 else {
+            return false
+        }
+        return true
+    }
+
+    /// Returns true if `name` is a single, non-traversal `.dmg` filename.
+    public static func isValidAssetName(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name.lowercased().hasSuffix(".dmg"),
+              !name.hasPrefix("."),
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0"),
+              !name.contains("..") else {
+            return false
+        }
+        return (name as NSString).lastPathComponent == name
+    }
+
+    /// Computes a safe local destination path inside `destinationDirectory` for `release`, rejecting unsafe asset names or escaping paths.
+    public static func safeDownloadDestinationURL(
+        for release: AppReleaseInfo,
+        in destinationDirectory: URL
+    ) throws -> URL {
+        guard isValidAssetName(release.assetName) else {
+            throw AppUpdateError.invalidResponse("Invalid release asset filename '\(release.assetName)'.")
+        }
+        let safeFileName = "NxNative-\(release.buildNumber).dmg"
+        let baseDir = destinationDirectory.standardizedFileURL
+        let destURL = baseDir.appendingPathComponent(safeFileName, isDirectory: false).standardizedFileURL
+        guard destURL.deletingLastPathComponent() == baseDir else {
+            throw AppUpdateError.invalidResponse("Resolved download path escapes destination directory.")
+        }
+        return destURL
+    }
 
     /// Reads the running app's version and numeric build number from `Info.plist`.
     /// Returns `buildNumber == nil` for unbundled `swift run` dev binaries.
@@ -152,7 +224,49 @@ public enum AppUpdater {
         }
     }
 
-    /// Selects the newest non-draft, non-prerelease `gui-v*` release with an HTTPS `.dmg` asset.
+    /// Extracts a Base64-encoded 64-byte Ed25519 signature from the release notes body, if present.
+    public static func extractEd25519Signature(body: String?) -> String? {
+        guard let body else { return nil }
+        let pattern = #"(?i)ed25519[- ]signature[^\nA-Za-z0-9+/=]{0,20}([A-Za-z0-9+/]{86}==)(?![A-Za-z0-9+/=])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+              let range = Range(match.range(at: 1), in: body) else {
+            return nil
+        }
+        let b64 = String(body[range])
+        guard let raw = Data(base64Encoded: b64), raw.count == 64 else {
+            return nil
+        }
+        return b64
+    }
+
+    /// Verifies a detached Ed25519 signature over `nxnative-dmg-sha256:<sha256Hex>` against a Base64-encoded 32-byte raw public key.
+    public static func verifyDetachedSignature(
+        sha256Hex: String,
+        signatureBase64: String?,
+        publicKeyBase64: String
+    ) throws {
+        let normalizedSHA = sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isHexSHA256(normalizedSHA) else {
+            throw AppUpdateError.signatureVerificationFailed("Invalid SHA-256 digest for signature verification.")
+        }
+        guard let keyData = Data(base64Encoded: publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else {
+            throw AppUpdateError.signatureVerificationFailed("Invalid pinned Ed25519 public key.")
+        }
+        guard let sigStr = signatureBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sigStr.isEmpty,
+              let sigData = Data(base64Encoded: sigStr),
+              sigData.count == 64 else {
+            throw AppUpdateError.signatureVerificationFailed("Release is missing a valid detached Ed25519 signature.")
+        }
+        let message = Data("nxnative-dmg-sha256:\(normalizedSHA)".utf8)
+        guard publicKey.isValidSignature(sigData, for: message) else {
+            throw AppUpdateError.signatureVerificationFailed("Detached Ed25519 signature did not match the downloaded DMG.")
+        }
+    }
+
+    /// Selects the newest non-draft, non-prerelease `gui-v*` release with a trusted HTTPS `.dmg` asset and valid SHA-256 digest.
     public static func selectLatestRelease(
         from data: Data,
         currentBuildNumber: UInt64?
@@ -177,10 +291,10 @@ public enum AppUpdater {
             let assets = (obj["assets"] as? [[String: Any]]) ?? []
             guard let dmgAsset = assets.first(where: { asset in
                 guard let name = asset["name"] as? String,
-                      name.lowercased().hasSuffix(".dmg"),
+                      isValidAssetName(name),
                       let urlStr = asset["browser_download_url"] as? String,
                       let url = URL(string: urlStr),
-                      url.scheme?.lowercased() == "https" else { return false }
+                      isAllowedDownloadURL(url) else { return false }
                 return true
             }) else { continue }
 
@@ -188,9 +302,22 @@ public enum AppUpdater {
                   let dlStr = dmgAsset["browser_download_url"] as? String,
                   let downloadURL = URL(string: dlStr) else { continue }
 
-            let htmlURL = (obj["html_url"] as? String).flatMap(URL.init(string:))
-                ?? URL(string: "https://github.com/seedds/nxnative/releases/tag/\(tag)")!
-            let sha = extractSHA256(digest: dmgAsset["digest"] as? String, body: body)
+            let htmlURL: URL
+            if let rawHTML = obj["html_url"], !(rawHTML is NSNull) {
+                guard let htmlStr = rawHTML as? String,
+                      let parsedHTML = URL(string: htmlStr),
+                      isAllowedReleasePageURL(parsedHTML) else { continue }
+                htmlURL = parsedHTML
+            } else {
+                htmlURL = URL(string: "https://github.com/seedds/nxnative/releases/tag/\(tag)")!
+            }
+
+            guard let sha = extractSHA256(digest: dmgAsset["digest"] as? String, body: body),
+                  isHexSHA256(sha) else { continue }
+            let signatureBase64 = extractEd25519Signature(body: body)
+            if pinnedReleasePublicKeyBase64 != nil && signatureBase64 == nil {
+                continue
+            }
             let sizeBytes = (dmgAsset["size"] as? NSNumber)?.int64Value
             let publishedAt = obj["published_at"] as? String
 
@@ -202,6 +329,7 @@ public enum AppUpdater {
                 downloadURL: downloadURL,
                 htmlURL: htmlURL,
                 expectedSHA256: sha,
+                expectedSignatureBase64: signatureBase64,
                 sizeBytes: sizeBytes,
                 publishedAt: publishedAt,
                 notes: body
@@ -274,26 +402,52 @@ public enum AppUpdater {
         return (true, nil)
     }
 
-    /// Downloads `release.downloadURL` to `destinationDirectory/<assetName>` with progress reporting and SHA-256 verification.
+    /// Downloads `release.downloadURL` to a safe filename inside `destinationDirectory` with progress reporting,
+    /// fail-closed SHA-256 verification, and optional detached Ed25519 signature verification.
     public static func downloadAndVerifyDMG(
         release: AppReleaseInfo,
         destinationDirectory: URL,
+        pinnedPublicKeyBase64: String? = pinnedReleasePublicKeyBase64,
         onProgress: @escaping @Sendable (Double?, Int64, Int64) -> Void
     ) async throws -> URL {
-        guard release.downloadURL.scheme?.lowercased() == "https" else {
-            throw AppUpdateError.invalidResponse("Download URL must use HTTPS.")
+        guard isAllowedDownloadURL(release.downloadURL) else {
+            throw AppUpdateError.invalidResponse("Download URL must use HTTPS on a trusted GitHub host.")
         }
+        guard let expectedSHA = release.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              isHexSHA256(expectedSHA) else {
+            throw AppUpdateError.invalidResponse("Release is missing a valid SHA-256 checksum.")
+        }
+        let destURL = try safeDownloadDestinationURL(for: release, in: destinationDirectory)
+        if let pinnedPublicKeyBase64 {
+            try verifyDetachedSignature(
+                sha256Hex: expectedSHA,
+                signatureBase64: release.expectedSignatureBase64,
+                publicKeyBase64: pinnedPublicKeyBase64
+            )
+        }
+
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        let destURL = destinationDirectory.appendingPathComponent(release.assetName)
         try? FileManager.default.removeItem(at: destURL)
 
         let downloader = DMGDownloader(destinationURL: destURL, expectedTotalBytes: release.sizeBytes ?? 0, onProgress: onProgress)
         let downloadedURL = try await downloader.download(from: release.downloadURL)
 
         let actualSHA = try sha256Hex(ofFileAt: downloadedURL)
-        if let expected = release.expectedSHA256?.lowercased(), actualSHA != expected {
+        guard actualSHA == expectedSHA else {
             try? FileManager.default.removeItem(at: downloadedURL)
-            throw AppUpdateError.checksumMismatch(expected: expected, actual: actualSHA)
+            throw AppUpdateError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
+        }
+        if let pinnedPublicKeyBase64 {
+            do {
+                try verifyDetachedSignature(
+                    sha256Hex: actualSHA,
+                    signatureBase64: release.expectedSignatureBase64,
+                    publicKeyBase64: pinnedPublicKeyBase64
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: downloadedURL)
+                throw error
+            }
         }
         return downloadedURL
     }
@@ -325,7 +479,7 @@ public enum AppUpdater {
         return nil
     }
 
-    /// Validates that `appURL` is a genuine `NxNative.app` bundle with an executable binary and matching build number (when specified).
+    /// Validates that `appURL` is a genuine, code-signed `NxNative.app` bundle with an executable binary and matching build number (when specified).
     public static func validateAppBundle(
         at appURL: URL,
         expectedBundleID: String = expectedBundleID,
@@ -341,8 +495,16 @@ public enum AppUpdater {
             throw AppUpdateError.invalidAppBundle("Unexpected bundle identifier '\(foundID)'.")
         }
         let execName = (plist["CFBundleExecutable"] as? String) ?? ""
+        guard !execName.isEmpty,
+              !execName.contains("/"),
+              !execName.contains("\\"),
+              !execName.contains("\0"),
+              execName != ".",
+              execName != ".." else {
+            throw AppUpdateError.invalidAppBundle("Invalid executable name '\(execName)'.")
+        }
         let execURL = appURL.appendingPathComponent("Contents/MacOS/\(execName)")
-        guard !execName.isEmpty, FileManager.default.isExecutableFile(atPath: execURL.path) else {
+        guard FileManager.default.isExecutableFile(atPath: execURL.path) else {
             throw AppUpdateError.invalidAppBundle("Missing executable '\(execName)'.")
         }
         if let expectedBuildNumber {
@@ -350,6 +512,28 @@ public enum AppUpdater {
             guard let foundBuild = parseBuildNumber(from: rawBuild), foundBuild == expectedBuildNumber else {
                 throw AppUpdateError.invalidAppBundle("Build number '\(rawBuild)' did not match expected \(expectedBuildNumber).")
             }
+        }
+        try verifyCodeSignature(ofAppBundleAt: appURL)
+    }
+
+    /// Verifies the macOS code signature of an `.app` bundle using `/usr/bin/codesign --verify --deep --strict`.
+    public static func verifyCodeSignature(ofAppBundleAt appURL: URL) throws {
+        let result: (status: Int32, stdout: Data, stderr: Data)
+        do {
+            result = try runProcess(
+                executable: "/usr/bin/codesign",
+                arguments: ["--verify", "--deep", "--strict", "--", appURL.path]
+            )
+        } catch {
+            throw AppUpdateError.invalidAppBundle("Could not run codesign verification: \(error.localizedDescription)")
+        }
+        guard result.status == 0 else {
+            let detail = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw AppUpdateError.invalidAppBundle(
+                detail.isEmpty
+                    ? "Code signature verification failed (codesign exited with code \(result.status))."
+                    : "Code signature verification failed: \(detail)"
+            )
         }
     }
 
@@ -474,7 +658,7 @@ public enum AppUpdater {
     }
 }
 
-private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+internal final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let expectedTotalBytes: Int64
     private let onProgress: @Sendable (Double?, Int64, Int64) -> Void
@@ -547,6 +731,31 @@ private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchec
         }
     }
 
+    internal static func validateRedirectRequest(_ request: URLRequest) -> Result<URLRequest, AppUpdateError> {
+        guard let targetURL = request.url, AppUpdater.isAllowedDownloadURL(targetURL) else {
+            let blocked = request.url?.absoluteString ?? "(missing URL)"
+            return .failure(.invalidResponse("Blocked redirect to untrusted URL: \(blocked)"))
+        }
+        return .success(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        switch Self.validateRedirectRequest(request) {
+        case .success(let allowedRequest):
+            completionHandler(allowedRequest)
+        case .failure(let error):
+            finish(with: .failure(error))
+            task.cancel()
+            completionHandler(nil)
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -560,6 +769,10 @@ private final class DMGDownloader: NSObject, URLSessionDownloadDelegate, @unchec
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let finalURL = downloadTask.response?.url, !AppUpdater.isAllowedDownloadURL(finalURL) {
+            finish(with: .failure(AppUpdateError.invalidResponse("Blocked response from untrusted URL: \(finalURL.absoluteString)")))
+            return
+        }
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
             finish(with: .failure(AppUpdateError.networkFailure("Download returned HTTP \(http.statusCode).")))
             return

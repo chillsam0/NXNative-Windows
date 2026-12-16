@@ -38,8 +38,18 @@ def _clean_field(s: str) -> str:
     return ' '.join((s or '').replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
 
 
+_SAFE_ACH_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
+def _is_safe_ach_id(aid: str) -> bool:
+    return bool(aid) and aid not in ('.', '..') and '..' not in aid and bool(_SAFE_ACH_ID_RE.match(aid))
+
+
 def sanitize_icon_stem(aid: str) -> str:
-    return re.sub(r'[^A-Za-z0-9._-]+', '_', aid.strip()) or 'achievement'
+    stem = re.sub(r'[^A-Za-z0-9._-]+', '_', aid.strip())
+    if not stem or stem in ('.', '..') or '..' in stem:
+        return 'achievement'
+    return stem
 
 
 def format_tsv(entries: list[dict], *, header_comments: list[str] | None = None) -> str:
@@ -76,20 +86,36 @@ def _validate_mem_cond(cond: str) -> str | None:
     return None
 
 
+def _validate_save_relpath(rel: str, cond: str) -> str | None:
+    p = rel.strip()
+    if not p:
+        return f'empty path in {cond!r}'
+    if p.startswith('/') or '\\' in p:
+        return f'unsafe save path {p!r} in {cond!r}'
+    if any(seg in ('', '.', '..') for seg in p.split('/')):
+        return f'unsafe save path {p!r} in {cond!r}'
+    return None
+
+
 def _validate_save_cond(cond: str) -> str | None:
     s = cond.strip()
     if s.startswith('exists:'):
-        return None if s[7:].strip() else f'empty path in {cond!r}'
+        return _validate_save_relpath(s[7:], cond)
     if s.startswith('contains:'):
         parts = s[9:].split(':', 1)
-        return None if len(parts) == 2 and parts[0].strip() and parts[1] else f'invalid contains condition {cond!r}'
+        if len(parts) != 2 or not parts[1]:
+            return f'invalid contains condition {cond!r}'
+        return _validate_save_relpath(parts[0], cond)
     if ':' not in s or '@' not in s:
         return f'invalid save condition {cond!r}'
     vt, rest = s.split(':', 1)
     if vt not in VALID_VTYPES:
         return f'unknown vtype {vt!r} in {cond!r}'
     rel, expr = rest.split('@', 1)
-    if not rel.strip() or not any(op in expr for op in VALID_OPS):
+    perr = _validate_save_relpath(rel, cond)
+    if perr:
+        return perr
+    if not any(op in expr for op in VALID_OPS):
         return f'invalid save offset expression {cond!r}'
     return None
 
@@ -147,6 +173,8 @@ def validate_catalog(tsv_path: Path, *, check_icons: bool = True) -> tuple[list[
         if not aid or not title:
             errors.append(f'{tsv_path}:{lineno}: empty id or title')
             continue
+        if not _is_safe_ach_id(aid):
+            errors.append(f'{tsv_path}:{lineno}: unsafe achievement id {aid!r}')
         if len(aid.encode('utf-8')) >= 64:
             errors.append(f'{tsv_path}:{lineno}: id {aid!r} exceeds 63-byte host buffer')
         if aid in seen_ids:
@@ -187,6 +215,8 @@ def validate_catalog(tsv_path: Path, *, check_icons: bool = True) -> tuple[list[
     if check_icons and icons_dir.is_dir():
         for e in entries:
             aid = e['id']
+            if not _is_safe_ach_id(aid):
+                continue
             if not any((icons_dir / f'{aid}{ext}').is_file() for ext in ('.png', '.jpg')):
                 errors.append(f'{tsv_path}: missing unlocked icon for {aid!r} in {icons_dir}')
 

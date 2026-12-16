@@ -132,6 +132,65 @@ class Entries(Base):
         for n in ('shader/a/mac/x', 'shader/a/ios/x', 'shader/ab/mac/x', 'shader0'): self.store.put(n, b'1')
         self.assertEqual(self.store.names('shader/a/'), {'shader/a/mac/x', 'shader/a/ios/x'})
 
+    def test_get_many_local_empty_duplicates_threads_and_large_chunks(self):
+        self.assertEqual(self.store.get_many([]), {})
+        self.assertEqual(self.store.get_raw_many([]), {})
+        count = shader_cache._BATCH_CHUNK * 2 + 37
+        items = [(f'k/{i:04d}', f'val-{i}'.encode()) for i in range(count)]
+        self.store.put_many(items)
+        want = [f'k/{i:04d}' for i in range(count)] + ['k/0000', 'missing/one']
+        got = self.store.get_many(want)
+        self.assertEqual(len(got), count)
+        self.assertEqual(got['k/0000'], b'val-0')
+        self.assertEqual(got[f'k/{count - 1:04d}'], f'val-{count - 1}'.encode())
+        self.assertNotIn('missing/one', got)
+        # Also works from worker threads via _reader() connections.
+        with cf.ThreadPoolExecutor(2) as pool:
+            res = pool.submit(self.store.get_many, want[:600]).result()
+        self.assertEqual(len(res), 600)
+        self.assertEqual(res['k/0599'], b'val-599')
+
+    def test_get_many_corrupt_zstd_recovery_with_mock_zstd(self):
+        class FakeZstdError(Exception): pass
+        class FakeZstd:
+            ZstdError = FakeZstdError
+            @staticmethod
+            def decompress(payload):
+                if payload == b'corrupt': raise FakeZstdError('bad frame')
+                return bytes(payload)
+        with mock.patch.object(shader_cache, 'zstd', FakeZstd):
+            # Local corrupt Zstd triggers _damage and returns {}.
+            self.store.put('shader/a/mac/k_b.metal', b'ok')
+            self.store.db.execute('UPDATE blob SET codec=?, payload=?', (shader_cache.ZSTD, b'corrupt'))
+            resets_before = self.store.resets
+            self.assertEqual(self.store.get_many(['shader/a/mac/k_b.metal']), {})
+            self.assertEqual(self.store.resets, resets_before + 1)
+            self.assertTrue(any('[RED]' in m for m in self.said))
+            # Corrupt Zstd in readonly falls back to the next readonly DB.
+            bad_ro = self.root / 'bad_ro.db'; sb = shader_cache.Store(bad_ro); sb.put('shader/d/mac/k', b'x'); sb.db.execute('UPDATE blob SET codec=?, payload=?', (shader_cache.ZSTD, b'corrupt')); sb.close()
+            good_ro = self.root / 'good_ro.db'; sg = shader_cache.Store(good_ro); sg.put('shader/d/mac/k', b'from good'); sg.close()
+            s = shader_cache.Store(self.root / 'local_ro.db', self.said.append); self.addCleanup(s.close)
+            s.readonly = shader_cache._ReadOnly([bad_ro, good_ro], self.said.append)
+            self.assertEqual(s.get_many(['shader/d/mac/k']), {'shader/d/mac/k': b'from good'})
+            # Corrupt Zstd in older falls back to the next older DB and adopts only the valid blob.
+            bad_old = self.root / 'bad_old.db'; sbo = shader_cache.Store(bad_old); sbo.put('metallib/mac/m.metallib', b'x'); sbo.db.execute('UPDATE blob SET codec=?, payload=?', (shader_cache.ZSTD, b'corrupt')); sbo.close()
+            good_old = self.root / 'good_old.db'; sgo = shader_cache.Store(good_old); sgo.put('metallib/mac/m.metallib', b'valid lib'); sgo.close()
+            s2 = shader_cache.Store(self.root / 'local_old.db', self.said.append, older=[bad_old, good_old]); self.addCleanup(s2.close)
+            self.assertEqual(s2.get_many(['metallib/mac/m.metallib']), {'metallib/mac/m.metallib': b'valid lib'})
+            self.assertEqual(s2._local_raw('metallib/mac/m.metallib')[1], b'valid lib')
+            # Remote.get_many falls back to parent get recovery on ZstdError.
+            s3 = shader_cache.Store(self.root / 'remote_bad.db', self.said.append); self.addCleanup(s3.close)
+            s3.put('shader/r/mac/k', b'x'); s3.db.execute('UPDATE blob SET codec=?, payload=?', (shader_cache.ZSTD, b'corrupt'))
+            here, there = shader_cache.multiprocessing.Pipe()
+            served = shader_cache.Served(s3, 0)
+            t = threading.Thread(target=served._serve, args=(here,), daemon=True); t.start()
+            try:
+                remote = shader_cache.Remote(there, s3.v2, s3.resets)
+                self.assertEqual(remote.get_many(['shader/r/mac/k']), {})
+                self.assertEqual(s3.resets, 1)
+            finally:
+                there.close(); t.join(5); here.close()
+
     def test_delete_prefix_takes_only_its_names_and_bytes_shared_stay(self):   # dmsh_build.py's staged outputs, once its image is written
         self.store.put('stage/x/mac/k_b.metallib', b'shared'); self.store.put('stage/x/mac/k_b.json', b'staged only')
         self.store.put('shader/d/mac/k_b.metallib', b'shared'); self.store.put('stage/xy', b'another stage')
@@ -346,6 +405,56 @@ class ReadOnly(Base):
         s.close()
         self.assertEqual(self.path.read_bytes(), before); self.assertEqual(self.path.stat().st_mtime_ns, stamp)
 
+    def test_names_skips_non_matching_prefixes_without_querying_sqlite(self):
+        self.store.put(f'shader/{D1}/mac/k_b.metal', b'source')
+        self.store.put('metallib/mac/a.metallib', b'library')
+        self.store.put('index/k.json', b'{}')
+        self.store.close()
+        older = shader_cache._ReadOnly([self.path], self.said.append, ('metallib/',)); self.addCleanup(older.close)
+        readonly = shader_cache._ReadOnly([self.path], self.said.append); self.addCleanup(readonly.close)
+        older_sql, ro_sql = [], []
+        older.dbs[0][1].set_trace_callback(older_sql.append)
+        readonly.dbs[0][1].set_trace_callback(ro_sql.append)
+        for prefix in ('shader/', f'shader/{D1}/mac/', 'index/', 'stage/', 'variant/'):
+            self.assertEqual(older.names(prefix), set())
+        self.assertEqual(older_sql, [], 'older must not query SQLite for non-metallib prefixes')
+        self.assertEqual(older.names('metallib/'), {'metallib/mac/a.metallib'})
+        self.assertEqual(older.names('met'), {'metallib/mac/a.metallib'})
+        self.assertEqual(older.names(''), {'metallib/mac/a.metallib'})
+        self.assertEqual(len(older_sql), 3)
+        for prefix in ('index/', 'stage/'):
+            self.assertEqual(readonly.names(prefix), set())
+        self.assertEqual(ro_sql, [], 'readonly must not query SQLite for non-shared prefixes')
+        self.assertEqual(readonly.names('shader/'), {f'shader/{D1}/mac/k_b.metal'})
+        self.assertEqual(len(ro_sql), 1)
+
+    def test_get_many_precedence_older_adoption_and_readonly_fallback(self):
+        older_path = self.root / 'older.db'
+        so = shader_cache.Store(older_path)
+        so.put('metallib/mac/a.metallib', b'from older')
+        so.put('metallib/mac/local_wins.metallib', b'older loser')
+        so.put(f'shader/{D1}/mac/k_b.metal', b'older chain shader')
+        so.close()
+        self.store.put('metallib/mac/a.metallib', b'ro loser')
+        self.store.put('metallib/mac/ro_only.metallib', b'from ro')
+        self.store.put(f'shader/{D1}/mac/k_b.metal', b'from ro shader')
+        self.store.put('index/k.json', b'private ro')
+        self.store.close()
+        s = shader_cache.Store(self.root / 'main.db', self.said.append, readonly=self.path, older=[older_path]); self.addCleanup(s.close)
+        s.put('metallib/mac/local_wins.metallib', b'from local')
+        older_sql = []
+        assert s.older is not None
+        s.older.dbs[0][1].set_trace_callback(older_sql.append)
+        # Asking only for shader/ and index/ skips older completely.
+        got_shaders = s.get_many([f'shader/{D1}/mac/k_b.metal', 'index/k.json'])
+        self.assertEqual(got_shaders, {f'shader/{D1}/mac/k_b.metal': b'from ro shader'})
+        self.assertEqual(older_sql, [])
+        # Asking for metallib/ adopts from older, keeps local precedence, falls back to readonly without copying readonly.
+        got = s.get_many(['metallib/mac/local_wins.metallib', 'metallib/mac/a.metallib', 'metallib/mac/ro_only.metallib', 'metallib/mac/absent.metallib'])
+        self.assertEqual(got, {'metallib/mac/local_wins.metallib': b'from local', 'metallib/mac/a.metallib': b'from older', 'metallib/mac/ro_only.metallib': b'from ro'})
+        self.assertIsNotNone(s._local_raw('metallib/mac/a.metallib'))
+        self.assertIsNone(s._local_raw('metallib/mac/ro_only.metallib'))
+
     def test_committed_wal_is_visible_while_normal_build_is_open(self):
         s = self.overlay()
         self.store.put('metallib/mac/new.metallib', b'committed in WAL')
@@ -554,6 +663,37 @@ class Writers(Base):
         self.assertEqual(set(ids), {'stage/a/1', 'stage/a/2', 'stage/a/3'})
         self.assertEqual(ids['stage/a/1'], ids['stage/a/2'])
         self.assertNotEqual(ids['stage/a/1'], ids['stage/a/3'])
+
+    def test_remote_and_buffered_remote_get_many(self):
+        count = shader_cache._BATCH_CHUNK + 25
+        self.store.put_many([(f'shader/d/mac/{i}', f'payload-{i}'.encode()) for i in range(count)])
+        here1, there1 = shader_cache.multiprocessing.Pipe()
+        here2, there2 = shader_cache.multiprocessing.Pipe()
+        served = shader_cache.Served(self.store, 0)
+        t1 = threading.Thread(target=served._serve, args=(here1,), daemon=True); t1.start()
+        t2 = threading.Thread(target=served._serve, args=(here2,), daemon=True); t2.start()
+        try:
+            remote = shader_cache.Remote(there1, self.store.v2, self.store.resets)
+            buffered = shader_cache.BufferedRemote(there2, self.store.v2, self.store.resets)
+            self.assertEqual(remote.get_many([]), {})
+            want = [f'shader/d/mac/{i}' for i in range(count)] + ['shader/d/mac/0', 'missing']
+            with mock.patch.object(remote, '_call', wraps=remote._call) as call:
+                got = remote.get_many(want)
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[0], 'get_raw_many')
+            self.assertEqual(len(got), count)
+            self.assertEqual(got['shader/d/mac/0'], b'payload-0')
+            self.assertEqual(got[f'shader/d/mac/{count - 1}'], f'payload-{count - 1}'.encode())
+            self.assertNotIn('missing', got)
+            # BufferedRemote flushes pending writes before get_many and preserves rollback on abort.
+            with self.assertRaises(RuntimeError), buffered.batch():
+                buffered.put('shader/d/mac/pending', b'uncommitted')
+                self.assertEqual(buffered.get_many(['shader/d/mac/pending', 'shader/d/mac/0']),
+                                 {'shader/d/mac/pending': b'uncommitted', 'shader/d/mac/0': b'payload-0'})
+                raise RuntimeError('abort batch')
+            self.assertEqual(buffered.get_many(['shader/d/mac/pending']), {})
+        finally:
+            there1.close(); there2.close(); t1.join(5); t2.join(5); here1.close(); here2.close()
 
 
 class Damage(unittest.TestCase):
@@ -814,6 +954,34 @@ class Compression(Base):
         self.assertEqual(p.exitcode, 0)
         self.assertEqual(self.store.get('metallib/mac/ok.metallib'), payload)
         self.assertTrue(any('[RED]' in m for m in self.said))
+
+    def test_get_many_corrupt_zstd_recovers_local_older_readonly_and_remote(self):
+        payload = b'shader source ' * 500
+        self.store.put('shader/a/mac/k_b.metal', payload)
+        self.store.db.execute('UPDATE blob SET payload=?', (b'not a valid zstd frame',))
+        self.assertEqual(self.store.get_many(['shader/a/mac/k_b.metal']), {})
+        self.assertTrue(any('[RED]' in m for m in self.said))
+        good = self.root / 'good_many.db'; sg = shader_cache.Store(good); sg.put('metallib/mac/a.metallib', b'from good'); sg.close()
+        bad = self.root / 'bad_many.db'; sb = shader_cache.Store(bad); sb.put('metallib/mac/a.metallib', payload); sb.db.execute('UPDATE blob SET payload=?', (b'corrupt',)); sb.close()
+        s_ro = shader_cache.Store(self.root / 's_ro.db', self.said.append); self.addCleanup(s_ro.close)
+        s_ro.readonly = shader_cache._ReadOnly([bad, good], self.said.append)
+        self.assertEqual(s_ro.get_many(['metallib/mac/a.metallib']), {'metallib/mac/a.metallib': b'from good'})
+        s_old = shader_cache.Store(self.root / 's_old.db', self.said.append, older=[bad, good]); self.addCleanup(s_old.close)
+        self.assertEqual(s_old.get_many(['metallib/mac/a.metallib']), {'metallib/mac/a.metallib': b'from good'})
+        self.assertEqual(s_old.get('metallib/mac/a.metallib'), b'from good')
+        # Remote.get_many falls back to parent get() on ZstdError.
+        s_rem = shader_cache.Store(self.root / 's_rem.db', self.said.append); self.addCleanup(s_rem.close)
+        s_rem.put('metallib/mac/bad.metallib', payload)
+        s_rem.db.execute('UPDATE blob SET payload=?', (b'bad zstd',))
+        here, there = shader_cache.multiprocessing.Pipe()
+        served = shader_cache.Served(s_rem, 0)
+        t = threading.Thread(target=served._serve, args=(here,), daemon=True); t.start()
+        try:
+            remote = shader_cache.Remote(there, s_rem.v2, s_rem.resets)
+            self.assertEqual(remote.get_many(['metallib/mac/bad.metallib']), {})
+            self.assertEqual(s_rem.resets, 1)
+        finally:
+            there.close(); t.join(5); here.close()
 
 
 if __name__ == '__main__': unittest.main()

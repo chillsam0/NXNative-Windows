@@ -216,6 +216,8 @@ struct AccountUserRow: View {
             }
             .fixedSize()
             .disabled(fixedEnv != nil || checking)
+            .accessibilityLabel("User")
+            .accessibilityValue(activeLabel)
         }
         .onAppear(perform: reload)
         #if os(macOS)
@@ -235,6 +237,7 @@ struct AccountUserRow: View {
         } message: {
             Text(renamePromptText())
         }
+        .onChange(of: errorNote) { _, new in postAccessibilityAnnouncement(new) }
         #endif
     }
 

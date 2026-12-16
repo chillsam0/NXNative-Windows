@@ -7,7 +7,7 @@
 import re, struct, sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import open
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 def unmask(b):
     """An @UTF table stored masked (Unicorn Overlord's CPKs): each byte XOR the low byte of a 16-bit value that starts at 0x655f and is multiplied by 0x4115 after every byte"""
@@ -119,13 +119,30 @@ def read(path, ent):
     if len(c) != usz: raise ValueError(f'{path}#{nm}: {len(c)} bytes, the TOC says {usz}')
     return c
 
+def safe_extract_path(out_dir: Path, entry_name: str) -> Path:
+    """Resolve an archive entry path inside out_dir, rejecting traversal, absolute/drive paths, NULs, and symlinks escaping out_dir."""
+    if '\0' in entry_name:
+        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
+    norm = entry_name.replace('\\', '/')
+    if norm.startswith('/') or PureWindowsPath(entry_name).drive or PureWindowsPath(norm).drive:
+        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
+    parts = PurePosixPath(norm).parts
+    if not parts or any(part == '..' for part in parts):
+        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
+    root = out_dir.resolve()
+    dst = root.joinpath(*parts).resolve()
+    if dst == root or not dst.is_relative_to(root):
+        raise ValueError(f'unsafe CPK entry path: {entry_name!r}')
+    return dst
+
+
 if __name__ == '__main__':
     p = sys.argv[1]
     es = files(p)
     if '--extract' in sys.argv:
-        i = sys.argv.index('--extract'); out = Path(sys.argv[i + 1]); rx = re.compile(sys.argv[i + 2]) if len(sys.argv) > i + 2 else None
+        i = sys.argv.index('--extract'); root = Path(sys.argv[i + 1]).resolve(); rx = re.compile(sys.argv[i + 2]) if len(sys.argv) > i + 2 else None
         for e in es:
             if rx and not rx.search(e[0]): continue
-            dst = out / e[0]; dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(read(p, e))
+            dst = safe_extract_path(root, e[0]); dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(read(p, e))
     else:
         for nm, off, csz, usz in es: print(f'{nm}\t{off:#x}\t{csz}\t{usz}')

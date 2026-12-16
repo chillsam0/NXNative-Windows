@@ -16,6 +16,7 @@ struct AppUpdateSheetView: View {
                 Image(systemName: "arrow.down.app.fill")
                     .font(.system(size: 32))
                     .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Software Update")
                         .font(.headline)
@@ -36,6 +37,20 @@ struct AppUpdateSheetView: View {
             footer
         }
         .padding(20)
+        .onChange(of: state.updateStatus) { _, newStatus in
+            switch newStatus {
+            case .upToDate(let current):
+                AccessibilityAnnouncer.announce("NxNative.app is up to date (\(current)).")
+            case .available(let release):
+                AccessibilityAnnouncer.announce("Version \(release.version) is available.")
+            case .readyToOpenDMG(let release, _, _):
+                AccessibilityAnnouncer.announce("Downloaded and verified \(release.assetName).")
+            case .failed(let message):
+                AccessibilityAnnouncer.announce("Update failed: \(message)")
+            case .idle, .checking, .downloading, .installing:
+                break
+            }
+        }
     }
 
     @ViewBuilder
@@ -57,6 +72,7 @@ struct AppUpdateSheetView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
+                    .accessibilityHidden(true)
                 Text("NxNative.app is up to date (\(current)).")
                     .font(.subheadline)
             }
@@ -87,7 +103,9 @@ struct AppUpdateSheetView: View {
 
                 if state.isBuildBusy || !state.runningGameIDs.isEmpty {
                     HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
                         Text("Finish or stop running builds and games before installing the update.")
                             .font(.caption)
                     }
@@ -122,7 +140,9 @@ struct AppUpdateSheetView: View {
         case .readyToOpenDMG(let release, _, let reason):
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
                     Text("Downloaded & verified \(release.assetName)")
                         .font(.subheadline.weight(.medium))
                 }
@@ -135,7 +155,9 @@ struct AppUpdateSheetView: View {
         case .failed(let message):
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                    Image(systemName: "xmark.octagon.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityHidden(true)
                     Text(message)
                         .font(.subheadline)
                         .textSelection(.enabled)
@@ -148,7 +170,8 @@ struct AppUpdateSheetView: View {
     @ViewBuilder
     private var footer: some View {
         HStack {
-            if let release = state.updateStatus.availableRelease {
+            if let release = state.updateStatus.availableRelease,
+               AppUpdater.isAllowedReleasePageURL(release.htmlURL) {
                 Button("Release Notes") {
                     NSWorkspace.shared.open(release.htmlURL)
                 }

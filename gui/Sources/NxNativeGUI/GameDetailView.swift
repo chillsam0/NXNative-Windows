@@ -53,11 +53,12 @@ struct GameDetailView: View {
         VStack(spacing: 0) {
             headerSection
             Divider()
-            Picker("", selection: $selectedTab) {
+            Picker("Game detail sections", selection: $selectedTab) {
                 ForEach(DetailTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -142,13 +143,14 @@ struct GameDetailView: View {
                         Text("·")
                         HStack(spacing: 4) {
                             Text("build \(buildID)").textSelection(.enabled)
-                            Button {
+                            AccessibleIconButton(
+                                systemImage: copiedBuildID == buildID ? "checkmark" : "doc.on.doc",
+                                accessibilityLabel: "Copy build ID \(buildID)",
+                                help: copiedBuildID == buildID ? "Copied" : "Copy build ID (\(buildID))"
+                            ) {
                                 copyBuildID(buildID)
-                            } label: {
-                                Image(systemName: copiedBuildID == buildID ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.plain)
-                            .help(copiedBuildID == buildID ? "Copied" : "Copy build ID (\(buildID))")
                         }
                     }
                     if let chain = game.chain {
@@ -171,6 +173,7 @@ struct GameDetailView: View {
                     HStack(spacing: 6) {
                         Image(systemName: result.outcome == "quit" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(result.outcome == "quit" ? .green : .orange)
+                            .accessibilityHidden(true)
                         Text("Last session: \(result.humanSummary) (\(formatDuration(result.durationSeconds)))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -247,7 +250,9 @@ struct GameDetailView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .accessibilityHidden(true)
                     }
+                    .accessibilityLabel("More actions for \(game.name)")
                 }
 
                 Button("Done", action: onBack)
@@ -320,7 +325,7 @@ struct GameDetailView: View {
                         HStack {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
-                            Picker("", selection: $selectedUserSlot) {
+                            Picker("Preselected User", selection: $selectedUserSlot) {
                                 ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
@@ -334,15 +339,16 @@ struct GameDetailView: View {
 
                         Divider()
 
-                        HStack {
-                            Text("Cloud Saves Folder")
-                                .frame(width: 150, alignment: .leading)
-                            TextField("Off (or 'icloud' for iCloud Drive)", text: $cloudSavesFolder)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { game.preferences.cloudSavesFolder = cloudSavesFolder }
-                            Button("Choose…") {
-                                pickCloudFolder()
-                            }
+                        AccessiblePathRow(
+                            title: "Cloud Saves Folder",
+                            placeholder: "Off (or 'icloud' for iCloud Drive)",
+                            text: $cloudSavesFolder,
+                            labelWidth: 150,
+                            labelFont: nil,
+                            spacing: nil,
+                            onSubmit: { game.preferences.cloudSavesFolder = cloudSavesFolder },
+                            onChoose: { pickCloudFolder() }
+                        ) {
                             Button("iCloud") {
                                 cloudSavesFolder = "icloud"
                                 game.preferences.cloudSavesFolder = "icloud"
@@ -357,31 +363,31 @@ struct GameDetailView: View {
 
                         Divider()
 
-                        HStack {
-                            Text("LAN Peers")
-                                .frame(width: 150, alignment: .leading)
-                            TextField("IPv4 addresses (comma or space separated)", text: $lanPeers)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { game.preferences.lanPeers = lanPeers }
-                        }
+                        AccessibleFieldRow(
+                            title: "LAN Peers",
+                            placeholder: "IPv4 addresses (comma or space separated)",
+                            text: $lanPeers,
+                            labelWidth: 150,
+                            onSubmit: { game.preferences.lanPeers = lanPeers }
+                        )
 
-                        HStack {
-                            Text("Controller Map")
-                                .frame(width: 150, alignment: .leading)
-                            TextField("e.g. A=B,B=A,X=Y,Y=X", text: $padMap)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.body.monospaced())
-                                .onSubmit { game.preferences.padMap = padMap }
-                        }
+                        AccessibleFieldRow(
+                            title: "Controller Map",
+                            placeholder: "e.g. A=B,B=A,X=Y,Y=X",
+                            text: $padMap,
+                            labelWidth: 150,
+                            fieldFont: .body.monospaced(),
+                            onSubmit: { game.preferences.padMap = padMap }
+                        )
 
-                        HStack {
-                            Text("Keyboard Map")
-                                .frame(width: 150, alignment: .leading)
-                            TextField("DM_KEYMAP override", text: $keyMap)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.body.monospaced())
-                                .onSubmit { game.preferences.keyMap = keyMap }
-                        }
+                        AccessibleFieldRow(
+                            title: "Keyboard Map",
+                            placeholder: "DM_KEYMAP override",
+                            text: $keyMap,
+                            labelWidth: 150,
+                            fieldFont: .body.monospaced(),
+                            onSubmit: { game.preferences.keyMap = keyMap }
+                        )
 
                         HStack {
                             Spacer()
@@ -407,6 +413,7 @@ struct GameDetailView: View {
                             .font(.system(.body, design: .monospaced))
                             .frame(minHeight: 90, maxHeight: 150)
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15)))
+                            .accessibilityLabel("Player environment overrides")
                         HStack {
                             if let envSaveFeedback {
                                 Text(envSaveFeedback)
@@ -479,7 +486,7 @@ struct GameDetailView: View {
 
             switch setting.kind {
             case "choice":
-                Picker("", selection: Binding(
+                Picker(setting.label, selection: Binding(
                     get: { currentValue },
                     set: { newVal in
                         settingValues[setting.env] = newVal
@@ -495,7 +502,7 @@ struct GameDetailView: View {
                 .disabled(isFixed)
 
             case "toggle":
-                Toggle("", isOn: Binding(
+                Toggle(setting.label, isOn: Binding(
                     get: { currentValue == setting.onValue },
                     set: { isOn in
                         let newVal = isOn ? setting.onValue : setting.offValue
@@ -530,6 +537,8 @@ struct GameDetailView: View {
                         )
                         .frame(width: 160)
                         .disabled(isFixed)
+                        .accessibilityLabel(setting.label)
+                        .accessibilityValue(setting.formattedRangeLabel(for: numeric, handheld: isHandheld))
                     }
                 } else {
                     Text(currentValue)
@@ -602,14 +611,15 @@ struct GameDetailView: View {
                                         Text(bid)
                                             .font(.caption.monospaced())
                                             .textSelection(.enabled)
-                                        Button {
+                                        AccessibleIconButton(
+                                            systemImage: copiedBuildID == bid ? "checkmark" : "doc.on.doc",
+                                            accessibilityLabel: "Copy build ID \(bid)",
+                                            help: copiedBuildID == bid ? "Copied" : "Copy build ID (\(bid))",
+                                            font: .caption
+                                        ) {
                                             copyBuildID(bid)
-                                        } label: {
-                                            Image(systemName: copiedBuildID == bid ? "checkmark" : "doc.on.doc")
-                                                .font(.caption)
                                         }
                                         .buttonStyle(.plain)
-                                        .help(copiedBuildID == bid ? "Copied" : "Copy build ID (\(bid))")
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -628,7 +638,9 @@ struct GameDetailView: View {
 
             if cheatsOverview?.safeModeFlagPresent == true {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
                     Text("Safe-mode flag detected from a previous crash with cheats active. The host will start with cheats off until restored in the in-game Cheats window.")
                         .font(.caption)
                 }
@@ -1008,6 +1020,7 @@ struct GameDetailView: View {
         pb.clearContents()
         pb.setString(buildID, forType: .string)
         copiedBuildID = buildID
+        AccessibilityAnnouncer.announce("Copied build ID \(buildID)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if copiedBuildID == buildID {
                 copiedBuildID = nil
@@ -1059,8 +1072,11 @@ struct GameDetailView: View {
             reloadCheats()
             saveSummary = SaveAndLogInspector.inspectSaves(for: game)
             envSaveFeedback = "Saved"
+            AccessibilityAnnouncer.announce("Saved env.txt")
         } catch {
-            envSaveFeedback = "Error: \(error.localizedDescription)"
+            let errorMessage = "Error: \(error.localizedDescription)"
+            envSaveFeedback = errorMessage
+            AccessibilityAnnouncer.announce(errorMessage)
         }
     }
 

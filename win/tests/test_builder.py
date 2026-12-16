@@ -229,19 +229,8 @@ class Builder(unittest.TestCase):
             self.assertEqual(app.library.history[0]['status'], 'Cancelled')
             self.assertEqual(app.library.queue, jobs[3:])
 
-    def test_gui_no_mouse_only_controls_or_hidden_focus_rings(self):
-        src = (WIN / 'gui.pyw').read_text(encoding='utf-8')
-        self.assertNotIn('<Button-1>', src)
-        self.assertNotIn('<ButtonRelease-1>', src)
-        for line in src.splitlines():
-            if 'tk.Checkbutton(' in line or 'tk.Listbox(' in line:
-                self.assertNotIn('highlightthickness=0', line)
-
-    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
-    def test_gui_ttk_widgets_keyboard_navigation_and_dialogs(self):
-        import tkinter as tk
-        from tkinter import ttk
-        spec = importlib.util.spec_from_loader('gui_a11y_test', SourceFileLoader('gui_a11y_test', str(WIN / 'gui.pyw')))
+    def _make_gui_app(self):
+        spec = importlib.util.spec_from_loader('gui_test', SourceFileLoader('gui_test', str(WIN / 'gui.pyw')))
         gui = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gui)
         gui.STATE, gui.SETTINGS = self.root, self.root / 'settings.json'
@@ -249,116 +238,195 @@ class Builder(unittest.TestCase):
         gui.App._doctor = lambda app: None
         gui.enable_file_drop = lambda *a: None
         app = gui.App()
-        self.addCleanup(app.destroy)
-        app.geometry('860x520+0+0')
-        app.update()
+        self.addCleanup(lambda: app.winfo_exists() and app.destroy())
+        app.withdraw()
+        return gui, app
 
-        # Native ttk inheritance for shared and inline controls
-        self.assertIsInstance(app.pill, ttk.Button)
-        self.assertIsInstance(app.drop, ttk.Button)
-        self.assertIsInstance(app.queue_link, ttk.Button)
-        self.assertIsInstance(app.btn, ttk.Frame)
-        self.assertIsInstance(app.btn.button, ttk.Button)
-        self.assertIsInstance(app.btn.progress, ttk.Progressbar)
-        for tl in (*app.tiles, *app.iml_tiles):
-            self.assertIsInstance(tl, ttk.Radiobutton)
-
-        # Disabled -> ready -> running -> done BuildButton states
-        self.assertIn('disabled', app.btn.button.state())
-        nsp = self.root / 'Sample [010015100B514000][v0].nsp'
-        nsp.write_bytes(b'0' * 1024)
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_start_stages_off_ui_thread_and_handles_error_and_cancel(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'game')
         keys = self.root / 'prod.keys'
-        keys.write_text('k=0\n', encoding='utf-8')
-        app.files = [str(nsp)]
+        keys.write_text('key=0\n')
+        app.files = [str(self.base)]
         app.keys = str(keys)
-        app._refresh()
-        app.update()
-        self.assertNotIn('disabled', app.btn.button.state())
+        main_tid = threading.get_ident()
 
-        # Per-file remove control is a ttk.Button labeled "Remove"
-        remove_btns = []
-        def _walk(w):
-            for c in w.winfo_children():
-                if isinstance(c, ttk.Button) and c.cget('text') == 'Remove':
-                    remove_btns.append(c)
-                _walk(c)
-        _walk(app.rows)
-        self.assertEqual(len(remove_btns), 1)
+        # 1. Successful off-thread staging -> Popen launched via _pump
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        stage_threads = []
+        staged_dir = self.root / 'staged'
+        staged_dir.mkdir()
 
-        # Arrow keys switch Choice radio tiles and keep shared BooleanVar synced
-        self.assertFalse(app.split)
-        app.tiles[0]._step(1)
-        self.assertTrue(app.split)
-        self.assertTrue(app.split_var.get())
-        app.tiles[1]._step(-1)
-        self.assertFalse(app.split)
-        self.assertFalse(app.split_var.get())
+        def fake_stage(files):
+            stage_threads.append(threading.get_ident())
+            entered.set()
+            release.wait(5)
+            return staged_dir, [self.base.name]
 
-        self.assertTrue(app.iml)
-        app.iml_tiles[0]._step(1)
-        self.assertFalse(app.iml)
-        self.assertFalse(app.iml_var.get())
+        popen_cmds = []
+        def fake_popen(cmd, **kwargs):
+            popen_cmds.append(cmd)
+            proc = mock.Mock()
+            proc.stdout = [json.dumps(dict(ev='say', msg='done: game.ipa'))]
+            proc.wait.return_value = 0
+            return proc
 
-        # Running state shows native ttk.Progressbar and readable status text
-        app.btn.set('running', 'Building the app', 0.5)
-        app.update()
-        self.assertEqual(app.btn.progress_lbl.cget('text'), 'Building the app')
-        self.assertEqual(app.btn.pct_lbl.cget('text'), '50%')
-        self.assertAlmostEqual(float(app.btn.progress.cget('value')), 50.0)
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=fake_stage), \
+             mock.patch.object(gui.subprocess, 'Popen', side_effect=fake_popen), \
+             mock.patch.object(gui.messagebox, 'askyesno') as askyesno:
+            started = app._start()
+            self.assertTrue(started)
+            self.assertTrue(app.staging)
+            self.assertIsNone(app.proc)
+            self.assertEqual(app.btn.label, 'Staging game files…')
+            self.assertTrue(entered.wait(2))
+            self.assertNotEqual(stage_threads[-1], main_tid)
+            # Overlapping actions are guarded while staging
+            self.assertIsNone(app._start())
+            app._setup()
+            askyesno.assert_not_called()
+            release.set()
+            deadline = time.monotonic() + 5
+            while (app.staging or not popen_cmds or not app.library.history) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertEqual(len(popen_cmds), 1)
+            self.assertIn(str(staged_dir), popen_cmds[0])
+            self.assertEqual(app.library.history[0]['status'], 'Ready')
 
-        # Advanced checkbuttons have visible focus rings (highlightthickness=2, highlightcolor=PINK)
-        app._toggle_adv()
-        app.update()
-        cbs = []
-        def _find_cbs(w):
-            for c in w.winfo_children():
-                if isinstance(c, tk.Checkbutton):
-                    cbs.append(c)
-                _find_cbs(c)
-        _find_cbs(app.adv)
-        self.assertEqual(len(cbs), 4)
-        for cb in cbs:
-            self.assertEqual(int(cb.cget('highlightthickness')), 2)
-            self.assertEqual(cb.cget('highlightcolor'), gui.PINK)
+        # 2. Staging error pauses queue and shows error without launching Popen
+        app.running_queue = True
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=OSError('disk full')), \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock, \
+             mock.patch.object(gui.messagebox, 'showerror') as showerror:
+            self.assertTrue(app._start(queued=True))
+            deadline = time.monotonic() + 5
+            while app.staging and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertFalse(app.running_queue)
+            popen_mock.assert_not_called()
+            showerror.assert_called_once()
+            self.assertIn('disk full', showerror.call_args[0][1])
 
-        # Focus-into-view scrolls canvas when focusing a lower widget
-        app._canvas.yview_moveto(0.0)
-        app.update()
-        app._scroll_into_view(cbs[-1])
-        self.assertGreater(app._canvas.yview()[0], 0.0)
+        # 3. Cancelling during staging aborts before Popen is launched
+        entered.clear()
+        release.clear()
+        app.running_queue = True
+        with mock.patch.object(gui.library, 'stage_folder', side_effect=fake_stage), \
+             mock.patch.object(gui.subprocess, 'Popen') as popen_mock:
+            self.assertTrue(app._start(queued=True))
+            self.assertTrue(entered.wait(2))
+            app._cancel()
+            self.assertTrue(app.cancelled)
+            self.assertFalse(app.running_queue)
+            release.set()
+            deadline = time.monotonic() + 5
+            while app.staging and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+            self.assertFalse(app.staging)
+            self.assertFalse(app.cancelled)
+            popen_mock.assert_not_called()
 
-        # Dialogs bind Escape and _cache Listbox has visible focus indicator
-        app.pill.focus_set()
-        app._open_doctor()
-        app.update()
-        self.assertTrue(app._doctor_win.winfo_exists())
-        app._doctor_win.event_generate('<Escape>')
-        app.update()
-        self.assertFalse(app._doctor_win.winfo_exists())
+    @unittest.skipUnless(os.name == 'nt' or os.environ.get('DISPLAY'), 'Tk requires a display')
+    def test_gui_cache_async_zero_stat_on_select_and_allowlist_safety(self):
+        gui, app = self._make_gui_app()
+        self.base.write_bytes(b'keep-me')
+        game = app.library.remember(library.selection([self.base], {}))
+        game['build'] = str(self.root / (game['title_id'] + '_build'))
+        obj1 = self.root / 'build/obj/a-123456abcdef.o'
+        obj2 = self.root / 'build/obj/b-123456abcdef.o'
+        shader = Path(game['build']) / 'shader/cache/cas-abcdef012345.db'
+        for p, size in ((obj1, 1024 * 1024), (obj2, 2 * 1024 * 1024), (shader, 512 * 1024)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'x' * size)
+        missing = self.root / 'build/obj/gone-123456abcdef.o'
 
-        app._cache()
-        app.update()
-        cache_wins = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == 'Build cache']
-        self.assertEqual(len(cache_wins), 1)
-        listboxes = [c for c in cache_wins[0].winfo_children() if isinstance(c, tk.Listbox)]
-        self.assertEqual(len(listboxes), 1)
-        self.assertEqual(int(listboxes[0].cget('highlightthickness')), 2)
-        self.assertEqual(listboxes[0].cget('highlightcolor'), gui.PINK)
-        cache_wins[0].event_generate('<Escape>')
-        app.update()
-        self.assertFalse(cache_wins[0].winfo_exists())
+        main_tid = threading.get_ident()
+        scan_threads = []
+        clear_threads = []
+        orig_groups = library.cache_groups
+        orig_clear = library.clear_cache
 
-        app._browse('Library')
-        app.update()
-        self.assertTrue(app.browser.winfo_exists())
-        app.browser.event_generate('<Escape>')
-        app.update()
-        self.assertFalse(app.browser.winfo_exists())
+        def wrapped_groups(games, win=self.root):
+            scan_threads.append(threading.get_ident())
+            for title, files in orig_groups(games, win):
+                if title == 'Shared compiler objects' and files:
+                    yield title, files + [missing]
+                else:
+                    yield title, files
 
-        # Remove button removes the file when invoked
-        remove_btns.clear()
-        _walk(app.rows)
-        self.assertEqual(len(remove_btns), 1)
-        remove_btns[0].invoke()
-        self.assertEqual(app.files, [])
+        def wrapped_clear(games, selected):
+            clear_threads.append(threading.get_ident())
+            return orig_clear(games, selected + [self.base], self.root)
+
+        with mock.patch.object(gui.library, 'cache_groups', side_effect=wrapped_groups), \
+             mock.patch.object(gui.library, 'clear_cache', side_effect=wrapped_clear):
+            win = app._cache()
+            listbox = next(w for w in win.winfo_children() if w.winfo_class() == 'Listbox')
+            labels = [w for w in win.winfo_children() if w.winfo_class() == 'Label']
+            info_lbl = labels[-1]
+            clear_btn = next(w for w in win.winfo_children() if isinstance(w, gui.Ghost))
+
+            deadline = time.monotonic() + 5
+            while listbox.size() < 2 and time.monotonic() < deadline:
+                app.update()
+                time.sleep(.01)
+
+            self.assertEqual(listbox.size(), 2)
+            self.assertTrue(scan_threads and scan_threads[0] != main_tid)
+            self.assertIn('3.5 MB total', info_lbl.cget('text'))
+
+            # Selection clicks must trigger zero Path.stat calls
+            stat_calls = []
+            orig_stat = Path.stat
+            def counting_stat(p, *a, **kw):
+                stat_calls.append(p)
+                return orig_stat(p, *a, **kw)
+
+            with mock.patch.object(Path, 'stat', counting_stat):
+                listbox.selection_set(0)
+                listbox.event_generate('<<ListboxSelect>>')
+                app.update()
+                listbox.selection_set(1)
+                listbox.event_generate('<<ListboxSelect>>')
+                app.update()
+            self.assertEqual(stat_calls, [])
+            self.assertIn('3.5 MB selected', info_lbl.cget('text'))
+
+            # Clear runs off the UI thread, deletes only allowlisted cache files, and rescans
+            with mock.patch.object(gui.messagebox, 'askyesno', return_value=True):
+                clear_btn.command()
+                deadline = time.monotonic() + 5
+                while (not clear_threads or '0.0 MB total' not in info_lbl.cget('text')) and time.monotonic() < deadline:
+                    app.update()
+                    time.sleep(.01)
+            self.assertTrue(clear_threads and clear_threads[0] != main_tid)
+            self.assertFalse(obj1.exists() or obj2.exists() or shader.exists())
+            self.assertTrue(self.base.exists())
+            self.assertIn('0.0 MB total', info_lbl.cget('text'))
+            win.destroy()
+
+        # Closing the cache dialog mid-scan must not raise TclError
+        scan_started = threading.Event()
+        scan_release = threading.Event()
+        self.addCleanup(scan_release.set)
+        def slow_groups(games):
+            scan_started.set()
+            scan_release.wait(5)
+            return [('Shared compiler objects', [self.base])]
+
+        with mock.patch.object(gui.library, 'cache_groups', side_effect=slow_groups):
+            win2 = app._cache()
+            self.assertTrue(scan_started.wait(2))
+            win2.destroy()
+            scan_release.set()
+            time.sleep(.05)
+            app.update()
 

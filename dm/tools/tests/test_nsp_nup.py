@@ -794,9 +794,12 @@ class Pack(Base):
         work, logs, p = self.out(), self.out() / 'logs', self.dir / 'dlc.nsp'
         logs.mkdir(parents=True); p.write_bytes(b'nsp')
         runs = []
-        def extract(argv, log, **kw): runs.append(argv); Path(argv[4]).parent.mkdir(parents=True, exist_ok=True); Path(argv[4]).write_bytes(b'from the NSP')
+        def extract_parallel(items, jobs, make_cmd, log_path, **kw):
+            for done, item in enumerate(items, 1):
+                argv = make_cmd(item); runs.append(argv); Path(argv[4]).write_bytes(b'from the NSP')
+                if kw.get('on_done'): kw['on_done'](done)
         nsp_fam, nup_fam = {'dlc': [(TID + 0x1001, 0, p)]}, {'dlc': [(t, None, k) for t, k in dlc.items()], 'nup': n}
-        with mock.patch.object(nsp, 'run', side_effect=extract):
+        with mock.patch.object(nsp.proc_group, 'run_parallel', side_effect=extract_parallel):
             for fam in (nsp_fam, nsp_fam, nup_fam): aoc = nsp.extract_aoc('nx', 'keys', REPO, work, app, fam, logs)
             self.assertEqual(len(runs), 1)   # reused while the NSPs and aoc/ are unchanged
             self.assertIn('dlcfile', romfs_image.read_index(aoc / '1.img'))

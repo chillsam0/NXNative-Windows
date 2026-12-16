@@ -58,6 +58,150 @@ static _Atomic uint64_t g_prot_begun, g_prot_done;   // read-only protection ope
 // Monotonically widened address bounding box of all registered pools (published before r->live = 1) for O(1) rejection of non-pool addresses in prep_write/on_fault
 static _Atomic uintptr_t g_min_base = UINTPTR_MAX, g_max_end = 0;
 static int g_free_hint;   // lowest potentially-free slot (g_slot_mu held)
+
+// Double-buffered sorted interval index for O(log N + k) range queries without locks.
+// Entries are sorted by (base ASC, slot ASC); max_end is the prefix maximum of end over 0..i.
+// Writers (under g_slot_mu) wait for snap[1 - cur].readers == 0, rebuild snap[1 - cur], and
+// publish g_idx_cur = 1 - cur with seq_cst (matching idx_acquire's Dekker check on readers/g_idx_cur).
+// Readers always release snap->readers before calling release_page, busy_wait, or mprotect.
+enum { IDX_F_SHARED = 1u << 0, IDX_STACK_CAP = 32, IDX_INIT_CAP = 64 };
+typedef struct {
+    uintptr_t base;
+    uintptr_t end;
+    uintptr_t max_end;
+    int slot;
+    uint32_t flags;
+} idx_entry_t;
+_Static_assert(sizeof(idx_entry_t) == 32, "idx_entry_t must be 32 bytes");
+typedef struct {
+    idx_entry_t *entries;
+    int count;
+    int cap;
+    _Atomic int readers;
+} idx_snap_t;
+static idx_snap_t g_idx_snap[2];
+static _Atomic int g_idx_cur;
+
+static inline idx_snap_t *idx_acquire(void) {
+    for (;;) {
+        int cur = atomic_load_explicit(&g_idx_cur, memory_order_acquire);
+        idx_snap_t *s = &g_idx_snap[cur];
+        atomic_fetch_add(&s->readers, 1);
+        if (atomic_load(&g_idx_cur) == cur) return s;
+        atomic_fetch_sub_explicit(&s->readers, 1, memory_order_release);
+    }
+}
+static inline void idx_release(idx_snap_t *s) { atomic_fetch_sub_explicit(&s->readers, 1, memory_order_release); }
+static inline const idx_snap_t *idx_current_locked(void) { return &g_idx_snap[atomic_load_explicit(&g_idx_cur, memory_order_relaxed)]; }
+// First index in [0, count] with e[idx].base >= key
+static inline int idx_upper_bound_lt(const idx_entry_t *e, int count, uintptr_t key) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (e[mid].base < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return hi;
+}
+// First index in [0, count] with e[idx].base > key
+static inline int idx_upper_bound_le(const idx_entry_t *e, int count, uintptr_t key) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (e[mid].base <= key) lo = mid + 1;
+        else hi = mid;
+    }
+    return hi;
+}
+// Lock-free overlap query over [q_start, q_end): copies up to max_slots matching slot indices
+// into slots[] (in reverse snapshot order) and releases snap->readers before returning.
+// Returns match count, or -1 if more than max_slots ranges overlap (caller falls back to g_blk scan).
+static int idx_query_overlap(uintptr_t q_start, uintptr_t q_end, int *slots, int max_slots) {
+    idx_snap_t *s = idx_acquire();
+    const idx_entry_t *e = s->entries;
+    int hi = idx_upper_bound_lt(e, s->count, q_end);
+    int n = 0;
+    for (int i = hi - 1; i >= 0; i--) {
+        if (e[i].max_end <= q_start) break;
+        if (e[i].end > q_start) {
+            if (n >= max_slots) { idx_release(s); return -1; }
+            slots[n++] = e[i].slot;
+        }
+    }
+    idx_release(s);
+    return n;
+}
+static void idx_ensure_cap(idx_snap_t *s, int need) {
+    if (s->cap >= need) return;
+    int cap = s->cap ? s->cap : IDX_INIT_CAP;
+    while (cap < need) cap *= 2;
+    if (cap > MAX_RANGE) cap = MAX_RANGE;
+    idx_entry_t *grown = realloc(s->entries, (size_t)cap * sizeof *grown);
+    if (!grown) die("dirty-page tracking: out of memory for %d index entries", cap);
+    s->entries = grown;
+    s->cap = cap;
+}
+static void idx_insert_locked(uintptr_t base, uintptr_t end, int slot, int shared) {
+    int cur = atomic_load_explicit(&g_idx_cur, memory_order_relaxed), next = 1 - cur;
+    const idx_snap_t *src = &g_idx_snap[cur];
+    idx_snap_t *dst = &g_idx_snap[next];
+    while (atomic_load(&dst->readers) != 0) sched_yield();
+    int count = src->count;
+    idx_ensure_cap(dst, count + 1);
+    const idx_entry_t *se = src->entries;
+    idx_entry_t *de = dst->entries;
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (se[mid].base < base || (se[mid].base == base && se[mid].slot < slot)) lo = mid + 1;
+        else hi = mid;
+    }
+    int pos = lo;
+    if (pos > 0) memcpy(de, se, (size_t)pos * sizeof *de);
+    de[pos] = (idx_entry_t){ .base = base, .end = end, .max_end = end, .slot = slot, .flags = shared ? IDX_F_SHARED : 0 };
+    if (pos < count) memcpy(de + pos + 1, se + pos, (size_t)(count - pos) * sizeof *de);
+    int new_count = count + 1;
+    uintptr_t cur_max = pos > 0 ? de[pos - 1].max_end : 0;
+    for (int i = pos; i < new_count; i++) {
+        if (de[i].end > cur_max) cur_max = de[i].end;
+        de[i].max_end = cur_max;
+    }
+    if (shared) {
+        int ov_hi = idx_upper_bound_lt(de, new_count, end);
+        for (int i = ov_hi - 1; i >= 0; i--) {
+            if (de[i].max_end <= base) break;
+            if (de[i].end > base) de[i].flags |= IDX_F_SHARED;
+        }
+    }
+    dst->count = new_count;
+    atomic_store(&g_idx_cur, next);
+}
+static void idx_remove_locked(int r_idx, uintptr_t base, uintptr_t end, int had_shared) {
+    int cur = atomic_load_explicit(&g_idx_cur, memory_order_relaxed), next = 1 - cur;
+    const idx_snap_t *src = &g_idx_snap[cur];
+    idx_snap_t *dst = &g_idx_snap[next];
+    while (atomic_load(&dst->readers) != 0) sched_yield();
+    int count = src->count, new_count = count - 1;
+    if (new_count > 0) idx_ensure_cap(dst, new_count);
+    const idx_entry_t *se = src->entries;
+    idx_entry_t *de = dst->entries;
+    if (r_idx > 0) memcpy(de, se, (size_t)r_idx * sizeof *de);
+    if (r_idx < new_count) memcpy(de + r_idx, se + r_idx + 1, (size_t)(new_count - r_idx) * sizeof *de);
+    uintptr_t cur_max = r_idx > 0 ? de[r_idx - 1].max_end : 0;
+    for (int i = r_idx; i < new_count; i++) {
+        if (de[i].end > cur_max) cur_max = de[i].end;
+        de[i].max_end = cur_max;
+    }
+    if (had_shared && new_count > 0) {
+        int ov_hi = idx_upper_bound_lt(de, new_count, end);
+        for (int i = ov_hi - 1; i >= 0; i--) {
+            if (de[i].max_end <= base) break;
+            if (de[i].end > base) de[i].flags = rg(de[i].slot)->shared_n ? IDX_F_SHARED : 0;
+        }
+    }
+    dst->count = new_count;
+    atomic_store(&g_idx_cur, next);
+}
 static void mp(uintptr_t a, size_t len, int prot) {
     atomic_fetch_add(&g_mp_begun, 1);
     uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot); atomic_fetch_add(&g_mp_done, 1);
@@ -103,21 +247,19 @@ typedef struct {
     range_t *range;
     uintptr_t base;
     uintptr_t end;
-    // Exclusive bounds that keep earlier registry entries from containing a hit.
-    uintptr_t start_upper_bound;
-    uintptr_t end_lower_bound;
     uint64_t epoch;
 } cached_span_t;
 
 // Keep a power-of-two capacity so the insertion counter can wrap naturally.
 enum { SPAN_CACHE_SIZE = 8, SPAN_CACHE_MASK = SPAN_CACHE_SIZE - 1 };
 
-// Find the first registered range containing [start, start + length).
-// Cache descriptors, never page generations or dirty/clean results.
+// Find the first (lowest-slot) registered range containing [start, start + length).
+// Cache non-overlapping descriptors, never page generations or dirty/clean results.
 static range_t *find_span(uintptr_t start, size_t length) {
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
     uintptr_t end = start + length;
+    if (end < start) return NULL;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
     if (!(epoch & 1)) {
@@ -131,57 +273,43 @@ static range_t *find_span(uintptr_t start, size_t length) {
             if (start < entry->base || end > entry->end) {
                 continue;
             }
-            // A containing range is not enough: every earlier slot must still
-            // fail to contain this span, or we could read the wrong generation.
-            if (start >= entry->start_upper_bound || end <= entry->end_lower_bound) {
-                continue;
-            }
             if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
                 return entry->range;
             }
         }
     }
 
-    uintptr_t start_upper_bound = UINTPTR_MAX;
-    uintptr_t end_lower_bound = 0;
-    int range_count = atomic_load(&g_nr);
-    for (int slot = 0; slot < range_count; slot++) {
-        range_t *range = rg(slot);
-        if (!live_at(slot)) {
-            continue;
+    idx_snap_t *s = idx_acquire();
+    const idx_entry_t *ent = s->entries;
+    int hi = idx_upper_bound_le(ent, s->count, start);
+    int best_slot = -1;
+    uintptr_t best_base = 0, best_end = 0;
+    uint32_t best_flags = 0;
+    for (int i = hi - 1; i >= 0; i--) {
+        if (ent[i].max_end < end) break;
+        if (ent[i].end >= end && (best_slot < 0 || ent[i].slot < best_slot)) {
+            best_slot = ent[i].slot;
+            best_base = ent[i].base;
+            best_end = ent[i].end;
+            best_flags = ent[i].flags;
         }
-        uintptr_t base = rb(range);
-        uintptr_t limit = re(range);
-        if (start < base) {
-            // Future hits must keep starting before this excluded range.
-            if (base < start_upper_bound) {
-                start_upper_bound = base;
-            }
-            continue;
-        }
-        if (end > limit) {
-            // Future hits must keep ending beyond this excluded range.
-            if (limit > end_lower_bound) {
-                end_lower_bound = limit;
-            }
-            continue;
-        }
-
-        // Only cache a selection made against one unchanged, stable registry.
-        if (!(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
-            recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
-                .range = range,
-                .base = base,
-                .end = limit,
-                .start_upper_bound = start_upper_bound,
-                .end_lower_bound = end_lower_bound,
-                .epoch = epoch,
-            };
-            next_cache_slot++;
-        }
-        return range;
     }
-    return NULL;
+    idx_release(s);
+    if (best_slot < 0) return NULL;
+    range_t *range = rg(best_slot);
+
+    // Only cache a non-overlapping selection made against one unchanged, stable registry.
+    if (!(best_flags & IDX_F_SHARED) && !(epoch & 1) &&
+        atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+        recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
+            .range = range,
+            .base = best_base,
+            .end = best_end,
+            .epoch = epoch,
+        };
+        next_cache_slot++;
+    }
+    return range;
 }
 // find_span for a reader outside g_slot_mu: the range pinned (the caller unpins it), trying the caller's kept range first. NULL = untracked, or retired at every try
 static range_t *pin_span(range_t *kept, uintptr_t a, size_t len) {
@@ -238,12 +366,27 @@ static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
     uintptr_t a = (uintptr_t)addr;
+    if (a < atomic_load_explicit(&g_min_base, memory_order_acquire) || a >= atomic_load_explicit(&g_max_end, memory_order_acquire)) return 0;
     int claimed = 0;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done), pdone = atomic_load(&g_prot_done);
-        int ours = 0, n = atomic_load(&g_nr);
-        for (int i = 0; i < n; i++)   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
-            { range_t *r = rg(i); if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); } }
+        int ours = 0;
+        int slots[IDX_STACK_CAP];
+        int nslots = idx_query_overlap(a, a + 1, slots, IDX_STACK_CAP);
+        if (nslots >= 0) {
+            for (int j = nslots - 1; j >= 0; j--) {   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
+                int i = slots[j];
+                range_t *r = rg(i);
+                if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) {
+                    if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults);
+                    unpin(r);
+                }
+            }
+        } else {
+            int n = atomic_load(&g_nr);
+            for (int i = 0; i < n; i++)
+                { range_t *r = rg(i); if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); } }
+        }
         if (ours) {
             claimed = 1;
             if (atomic_load(&g_prot_begun) == pdone) return 1;
@@ -273,20 +416,37 @@ static int release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t 
 }
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len; int in = 0;
-    if (!len || !atomic_load_explicit(&g_live, memory_order_acquire)) return;
+    if (!len || e < a || !atomic_load_explicit(&g_live, memory_order_acquire)) return;
     if (e <= atomic_load_explicit(&g_min_base, memory_order_acquire) || a >= atomic_load_explicit(&g_max_end, memory_order_acquire)) return;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t pdone = atomic_load(&g_prot_done);
-        int n = atomic_load(&g_nr), released = 0;
-        for (int i = 0; i < n; i++) {
-            range_t *r = rg(i);
-            if (!live_at(i) || e <= rb(r) || a >= re(r) || !pin(r)) continue;
-            uintptr_t base = rb(r), end = re(r);   // pinned: these hold until the unpin
-            if (e > base && a < end) {
-                uintptr_t lo = a > base ? a : base, hi = e < end ? e : end; in = 1;
-                released |= release_pages(r, (lo - base) >> g_shift, (hi - 1 - base) >> g_shift, &g_preps);
+        int released = 0;
+        int slots[IDX_STACK_CAP];
+        int nslots = idx_query_overlap(a, e, slots, IDX_STACK_CAP);
+        if (nslots >= 0) {
+            for (int j = nslots - 1; j >= 0; j--) {
+                int i = slots[j];
+                range_t *r = rg(i);
+                if (!live_at(i) || e <= rb(r) || a >= re(r) || !pin(r)) continue;
+                uintptr_t base = rb(r), end = re(r);   // pinned: these hold until the unpin
+                if (e > base && a < end) {
+                    uintptr_t lo = a > base ? a : base, hi = e < end ? e : end; in = 1;
+                    released |= release_pages(r, (lo - base) >> g_shift, (hi - 1 - base) >> g_shift, &g_preps);
+                }
+                unpin(r);
             }
-            unpin(r);
+        } else {
+            int n = atomic_load(&g_nr);
+            for (int i = 0; i < n; i++) {
+                range_t *r = rg(i);
+                if (!live_at(i) || e <= rb(r) || a >= re(r) || !pin(r)) continue;
+                uintptr_t base = rb(r), end = re(r);   // pinned: these hold until the unpin
+                if (e > base && a < end) {
+                    uintptr_t lo = a > base ? a : base, hi = e < end ? e : end; in = 1;
+                    released |= release_pages(r, (lo - base) >> g_shift, (hi - 1 - base) >> g_shift, &g_preps);
+                }
+                unpin(r);
+            }
         }
         if (!released || atomic_load(&g_prot_begun) == pdone) break;
     }
@@ -343,37 +503,55 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
-    for (int i = 0; i < n; i++) {
-        if (i == slot || !live_at(i)) continue;
-        range_t *c = rg(i);
-        if (rb(c) < end && re(c) > base) { c->shared_n++; shared++; }
+    {
+        const idx_snap_t *s = idx_current_locked();
+        const idx_entry_t *ent = s->entries;
+        int hi = idx_upper_bound_lt(ent, s->count, end);
+        for (int i = hi - 1; i >= 0; i--) {
+            if (ent[i].max_end <= base) break;
+            if (ent[i].end > base) { rg(ent[i].slot)->shared_n++; shared++; }
+        }
     }
     r->shared_n = shared;
     if (slot == n) atomic_store(&g_nr, n + 1);
     { uintptr_t mn = atomic_load_explicit(&g_min_base, memory_order_relaxed); if (base < mn) atomic_store_explicit(&g_min_base, base, memory_order_release); }
     { uintptr_t mx = atomic_load_explicit(&g_max_end, memory_order_relaxed); if (end > mx) atomic_store_explicit(&g_max_end, end, memory_order_release); }
     atomic_store_explicit(&r->live, 1, memory_order_release);
+    idx_insert_locked(base, end, slot, shared);
     atomic_fetch_add(&g_range_epoch, 1);
     pthread_mutex_unlock(&g_slot_mu);
 }
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
 void nvn_dirty_remove_range(const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
-    range_t *r = NULL; int r_slot = -1, n = atomic_load(&g_nr);
-    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) { r = rg(i); r_slot = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+    range_t *r = NULL; int r_slot = -1, r_idx = -1;
+    uintptr_t target_base = (uintptr_t)mem & ~(g_pg - 1);
+    {
+        const idx_snap_t *s = idx_current_locked();
+        const idx_entry_t *ent = s->entries;
+        int lo = idx_upper_bound_lt(ent, s->count, target_base);
+        for (int i = lo; i < s->count && ent[i].base == target_base; i++) {   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+            range_t *c = rg(ent[i].slot);
+            if (c->mem == (uintptr_t)mem) { r = c; r_slot = ent[i].slot; r_idx = i; break; }
+        }
+    }
     if (r) {
+        uintptr_t base = rb(r), end = re(r);
+        int had_shared = r->shared_n != 0;
         atomic_fetch_add(&g_range_epoch, 1);
-        prep_write((void *)rb(r), re(r) - rb(r));
-        if (r->shared_n) {
-            uintptr_t base = rb(r), end = re(r);
-            for (int i = 0; i < n; i++) {
-                range_t *c = rg(i);
-                if (c == r || !live_at(i)) continue;
-                if (rb(c) < end && re(c) > base) c->shared_n--;
+        prep_write((void *)base, end - base);
+        if (had_shared) {
+            const idx_snap_t *s = idx_current_locked();
+            const idx_entry_t *ent = s->entries;
+            int hi = idx_upper_bound_lt(ent, s->count, end);
+            for (int i = hi - 1; i >= 0; i--) {
+                if (ent[i].max_end <= base) break;
+                if (ent[i].end > base && ent[i].slot != r_slot) rg(ent[i].slot)->shared_n--;
             }
             r->shared_n = 0;
         }
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
+        idx_remove_locked(r_idx, base, end, had_shared);
         if (r_slot >= 0 && r_slot < g_free_hint) g_free_hint = r_slot;
         atomic_fetch_sub(&g_live, 1);
         atomic_fetch_add(&g_range_epoch, 1);
@@ -411,21 +589,28 @@ static void open_add(range_t *r, uintptr_t p, uint64_t h) {
 void nvn_dirty_open(const void *addr, size_t len) {
     pthread_mutex_lock(&g_slot_mu);
     g_nopen = 0;
-    uintptr_t a = (uintptr_t)addr, e = a + len; int n = atomic_load(&g_nr);
+    uintptr_t a = (uintptr_t)addr, e = a + len;
     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
     // The taken pages stay BUSY meanwhile: a fault or host write on one waits for the open below, and neither holds a BUSY page of its own while it waits
-    for (int k = 0; len && k < n; k++) {
-        range_t *r = rg(k);
-        if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
-        uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q; i++) {
-            uint8_t st = atomic_load(&r->state[i]);
-            if (st == PG_PROT) {
-                uint64_t h = page_hash((const void *)(rb(r) + (i << g_shift)));
-                if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+    if (len && e > a) {
+        const idx_snap_t *s = idx_current_locked();
+        const idx_entry_t *ent = s->entries;
+        int hi = idx_upper_bound_lt(ent, s->count, e);
+        for (int idx = hi - 1; idx >= 0; idx--) {
+            if (ent[idx].max_end <= a) break;
+            if (ent[idx].end <= a) continue;
+            range_t *r = rg(ent[idx].slot);
+            uintptr_t base = rb(r), end = re(r);
+            uintptr_t lo = a > base ? a : base, hi_a = e < end ? e : end, p = (lo - base) >> g_shift, q = (hi_a - 1 - base) >> g_shift;
+            for (uintptr_t i = p; i <= q; i++) {
+                uint8_t st = atomic_load(&r->state[i]);
+                if (st == PG_PROT) {
+                    uint64_t h = page_hash((const void *)(base + (i << g_shift)));
+                    if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+                }
+                if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
             }
-            if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
         }
     }
     for (size_t j = 0; j < g_nopen; ) {
@@ -459,18 +644,21 @@ void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { *opened = atomi
 // (or immediately covers all of [cur, end)).
 static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
     for (int tries = 0; tries < 4; tries++) {
-        range_t *best = NULL;
+        idx_snap_t *s = idx_acquire();
+        const idx_entry_t *ent = s->entries;
+        int hi = idx_upper_bound_le(ent, s->count, cur);
+        int best_slot = -1;
         uintptr_t best_end = 0;
-        int n = atomic_load(&g_nr);
-        for (int i = 0; i < n; i++) {
-            range_t *r = rg(i);
-            if (!live_at(i)) continue;
-            uintptr_t b = rb(r), e = re(r);
-            if (cur < b || cur >= e) continue;
-            if (e >= end) { best = r; break; }
-            if (e > best_end) { best = r; best_end = e; }
+        for (int i = hi - 1; i >= 0; i--) {
+            if (ent[i].max_end <= cur) break;
+            uintptr_t e = ent[i].end;
+            if (cur >= e) continue;
+            if (e >= end) { best_slot = ent[i].slot; break; }
+            if (e > best_end) { best_slot = ent[i].slot; best_end = e; }
         }
-        if (!best) return NULL;
+        idx_release(s);
+        if (best_slot < 0) return NULL;
+        range_t *best = rg(best_slot);
         if (pin(best)) {
             if (cur >= rb(best) && cur < re(best)) return best;
             unpin(best);
@@ -555,17 +743,21 @@ static void protect_span(const void *addr, size_t len, int sparse) {
     // never read an unstamped sibling range.
     uintptr_t a_pg = a & ~(g_pg - 1), last_pg = (end - 1) & ~(g_pg - 1);
     size_t nov = 0;
-    int n = atomic_load(&g_nr);
-    for (int i = 0; i < n; i++) {
-        range_t *c = rg(i);
-        if (!live_at(i) || rb(c) >= re(c) || rb(c) > last_pg || re(c) <= a_pg) continue;
-        if (nov == g_cov) {
-            size_t cap = g_cov ? 2 * g_cov : 16;
-            range_t **grown = realloc(g_ov, cap * sizeof *g_ov);
-            if (!grown) die("dirty-page tracking: out of memory for %zu overlapping ranges", cap);
-            g_ov = grown; g_cov = cap;
+    {
+        const idx_snap_t *s = idx_current_locked();
+        const idx_entry_t *ent = s->entries;
+        int hi = idx_upper_bound_le(ent, s->count, last_pg);
+        for (int i = hi - 1; i >= 0; i--) {
+            if (ent[i].max_end <= a_pg) break;
+            if (ent[i].end <= a_pg || ent[i].base >= ent[i].end) continue;
+            if (nov == g_cov) {
+                size_t cap = g_cov ? 2 * g_cov : 16;
+                range_t **grown = realloc(g_ov, cap * sizeof *g_ov);
+                if (!grown) die("dirty-page tracking: out of memory for %zu overlapping ranges", cap);
+                g_ov = grown; g_cov = cap;
+            }
+            g_ov[nov++] = rg(ent[i].slot);
         }
-        g_ov[nov++] = c;
     }
     if (nov == 0) { pthread_mutex_unlock(&g_slot_mu); return; }
     if (nov == 1) {
@@ -645,14 +837,20 @@ uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 // A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     if (!len) return;
+    uintptr_t e = addr + len;
+    if (e < addr) return;
     pthread_mutex_lock(&g_slot_mu);
-    for (int i = 0, n = atomic_load(&g_nr); i < n; i++) {
-        range_t *r = rg(i);
-        if (!live_at(i)) continue;
+    const idx_snap_t *s = idx_current_locked();
+    const idx_entry_t *ent = s->entries;
+    int hi = idx_upper_bound_lt(ent, s->count, e);
+    for (int idx = hi - 1; idx >= 0; idx--) {
+        if (ent[idx].max_end <= addr) break;
+        if (ent[idx].end <= addr) continue;
+        range_t *r = rg(ent[idx].slot);
         uintptr_t base = rb(r), end = re(r);
-        uintptr_t lo = addr > base ? addr : base, hi = addr + len < end ? addr + len : end;
-        if (hi <= lo) continue;
-        for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
+        uintptr_t lo = addr > base ? addr : base, hi_a = e < end ? e : end;
+        if (hi_a <= lo) continue;
+        for (uintptr_t p = (lo - base) >> g_shift; p <= (hi_a - 1 - base) >> g_shift; p++) {
             // A writable page has no clean reader. A CPU writer that has taken a protected page
             // already publishes its stamp. Serialize with it so the generation cannot move back.
             uint8_t state = PG_PROT;
@@ -727,18 +925,35 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
 // kernel has read-only with a generation no newer than the stamp was changed by a writer that does not fault (the GPU, or another mapping of the same memory)
 void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n) {
     static const char *const st[] = {"none", "prot", "busy", "open"};
-    uintptr_t a = (uintptr_t)addr; int k = atomic_load(&g_nr); size_t o = 0; int found = 0;
+    uintptr_t a = (uintptr_t)addr; size_t o = 0; int found = 0;
     if (!n) return;
     out[0] = 0;
-    for (int i = 0; i < k && o < n; i++) {
-        range_t *r = rg(i);
-        if (!live_at(i) || a < rb(r) || a >= re(r) || !pin(r)) continue;
-        if (a < rb(r) || a >= re(r)) { unpin(r); continue; }
-        uintptr_t p = (a - rb(r)) >> g_shift; uint8_t s = atomic_load(&r->state[p]);
-        int w = snprintf(out + o, n - o, "%sslot %d pool %#lx%s %s gen %llu born %llu", found++ ? "; " : "", i, (unsigned long)r->mem, (const void *)r == span ? " (kept)" : "",
-                         s < 4 ? st[s] : "?", (unsigned long long)atomic_load(&r->gen[p]), (unsigned long long)atomic_load(&r->born));
-        unpin(r);
-        if (w > 0) o += (size_t)w;
+    int slots[IDX_STACK_CAP];
+    int nslots = a < UINTPTR_MAX ? idx_query_overlap(a, a + 1, slots, IDX_STACK_CAP) : 0;
+    if (nslots >= 0) {
+        for (int j = nslots - 1; j >= 0 && o < n; j--) {
+            int i = slots[j];
+            range_t *r = rg(i);
+            if (!live_at(i) || a < rb(r) || a >= re(r) || !pin(r)) continue;
+            if (a < rb(r) || a >= re(r)) { unpin(r); continue; }
+            uintptr_t p = (a - rb(r)) >> g_shift; uint8_t s = atomic_load(&r->state[p]);
+            int w = snprintf(out + o, n - o, "%sslot %d pool %#lx%s %s gen %llu born %llu", found++ ? "; " : "", i, (unsigned long)r->mem, (const void *)r == span ? " (kept)" : "",
+                             s < 4 ? st[s] : "?", (unsigned long long)atomic_load(&r->gen[p]), (unsigned long long)atomic_load(&r->born));
+            unpin(r);
+            if (w > 0) o += (size_t)w;
+        }
+    } else {
+        int k = atomic_load(&g_nr);
+        for (int i = 0; i < k && o < n; i++) {
+            range_t *r = rg(i);
+            if (!live_at(i) || a < rb(r) || a >= re(r) || !pin(r)) continue;
+            if (a < rb(r) || a >= re(r)) { unpin(r); continue; }
+            uintptr_t p = (a - rb(r)) >> g_shift; uint8_t s = atomic_load(&r->state[p]);
+            int w = snprintf(out + o, n - o, "%sslot %d pool %#lx%s %s gen %llu born %llu", found++ ? "; " : "", i, (unsigned long)r->mem, (const void *)r == span ? " (kept)" : "",
+                             s < 4 ? st[s] : "?", (unsigned long long)atomic_load(&r->gen[p]), (unsigned long long)atomic_load(&r->born));
+            unpin(r);
+            if (w > 0) o += (size_t)w;
+        }
     }
     if (!found && o < n) { int w = snprintf(out + o, n - o, "no live range"); if (w > 0) o += (size_t)w; }
     vm_address_t va = a & ~(g_pg - 1); vm_size_t vs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;

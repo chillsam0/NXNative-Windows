@@ -209,6 +209,9 @@ struct LauncherView: View {
         }
         .onAppear { LanPlay.follow(m) }
         .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
+        .onChange(of: checkingShown) { _, shown in
+            if shown { postAccessibilityAnnouncement("Checking the cloud save…") }
+        }
     }
 
     private var mainPage: some View {
@@ -248,6 +251,7 @@ struct LauncherView: View {
                 .keyboardShortcut("[", modifiers: .command)
                 .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
             Text("Advanced settings").font(.headline).lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 12)
             Button(action: start) {
                 Label("Play", systemImage: "play.fill").font(.system(.body, design: .rounded).weight(.semibold)).padding(.horizontal, 8)
@@ -272,6 +276,7 @@ struct LauncherView: View {
                 Text(info("CFBundleName") ?? "Game").font(.system(.title, design: .rounded).weight(.bold)).lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(info("CFBundleName") ?? "")
+                    .accessibilityAddTraits(.isHeader)
                 Group {
                     if checkingShown {
                         HStack(spacing: 6) {

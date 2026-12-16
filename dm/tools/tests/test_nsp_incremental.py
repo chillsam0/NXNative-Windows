@@ -2174,11 +2174,14 @@ class ExtractAocCleanup(unittest.TestCase):
         dlc_nsp = self.tmp / 'dlc1.nsp'; dlc_nsp.write_bytes(b'nsp-dlc-1')
         ext_dir = self.tmp / 'ext_dlc'; self._make_img(ext_dir / '1.img')
 
-        def fake_run(cmd, log, **kw):
-            self._make_img(Path(cmd[4]))
+        def fake_run_parallel(items, jobs, make_cmd, log_path, **kw):
+            for done, item in enumerate(items, 1):
+                cmd = make_cmd(item)
+                self._make_img(Path(cmd[4]))
+                if kw.get('on_done'): kw['on_done'](done)
 
         with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'), \
-             mock.patch.object(nsp, 'run', side_effect=fake_run):
+             mock.patch.object(nsp.proc_group, 'run_parallel', side_effect=fake_run_parallel):
             ext_out = nsp.stage_external_dlc(self.work, ext_dir)
             self.assertEqual(ext_out, self.work / 'external-dlc/aoc')
 

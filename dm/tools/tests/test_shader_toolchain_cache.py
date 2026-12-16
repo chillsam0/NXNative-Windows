@@ -112,10 +112,84 @@ class ShaderCache(unittest.TestCase):
     def test_an_entry_pruned_during_a_restore_is_a_miss(self):   # another build sharing the cache removed it after the look at its names
         root = self.ns['cache_path']('digest')
         for name, data in (('key_b.json', b'{}'), ('key_b.metal', b'MSL'), ('key_b.metallib', b'library')): self.ns['STORE'].put(f'{root}/mac/{name}', data)
-        real = self.ns['STORE'].get
-        self.ns['STORE'].get = lambda name: None if name.endswith('key_b.json') else real(name)
-        self.addCleanup(lambda: setattr(self.ns['STORE'], 'get', real))
+        real = self.ns['STORE'].get_many
+        self.ns['STORE'].get_many = lambda names: {k: v for k, v in real(names).items() if not k.endswith('key_b.json')}
+        self.addCleanup(lambda: setattr(self.ns['STORE'], 'get_many', real))
         self.assertFalse(self.ns['restore_cache']('key', 'digest'))
+        self.assertEqual(list(Path(self.ns['out']).iterdir()), [])
+
+    def test_startup_and_restore_batch_queries_and_skip_older_for_shaders(self):
+        root_dir = Path(self.tmp.name)
+        older_path = root_dir / 'older.db'
+        ro_path = root_dir / 'readonly.db'
+        so = shader_cache.Store(older_path)
+        so.put('metallib/mac/old.metallib', b'old lib')
+        so.put('shader/old/mac/0000000000000000_b.metal', b'old chain')
+        so.close()
+        sr = shader_cache.Store(ro_path)
+        ios_dir = root_dir / 'ios'; ios_dir.mkdir()
+        self.ns.update(TARGETS={'mac', 'ios'}, IOSOUT=str(ios_dir))
+        keys = [f'{i:016x}' for i in range(40)]
+        digests = {k: f'd-{k}' for k in keys}
+        # 20 local hits, 10 readonly hits, 10 misses (3 code_fp, 3 rule_fp, 4 new key).
+        store = shader_cache.Store(root_dir / 'batched.db', readonly=ro_path, older=[older_path])
+        self.addCleanup(store.close)
+        for i, k in enumerate(keys[:30]):
+            target_store = store if i < 20 else sr
+            cp = self.ns['cache_path'](digests[k])
+            for label in ('mac', 'ios'):
+                target_store.put(f'{cp}/{label}/{k}_b.json', json.dumps({'chain': 'old-chain', 'k': k}).encode())
+                target_store.put(f'{cp}/{label}/{k}_b.metallib', f'lib-{label}-{k}'.encode())
+                if label == 'mac': target_store.put(f'{cp}/{label}/{k}_b.metal', f'msl-{k}'.encode())
+        sr.close()
+        rule_fp_same = hashlib.sha256(b'').hexdigest()
+        for k in keys[30:33]:
+            store.put(self.ns['cache_meta_path'](k), json.dumps({'digest': 'x', 'rule_fp': rule_fp_same, 'code_fp': 'old-code'}).encode())
+        for k in keys[33:36]:
+            store.put(self.ns['cache_meta_path'](k), json.dumps({'digest': 'x', 'rule_fp': 'old-rule', 'code_fp': 'source'}).encode())
+
+        main_sql, older_sql, ro_sql = [], [], []
+        store.db.set_trace_callback(main_sql.append)
+        assert store.older is not None and store.readonly is not None
+        store.older.dbs[0][1].set_trace_callback(older_sql.append)
+        store.readonly.dbs[0][1].set_trace_callback(ro_sql.append)
+
+        # Execute the real startup cache-check block from dmsh_build.py.
+        start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == '_cached_shader_names' for t in n.targets))
+        end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == 'NMISS' for t in n.targets)) + 1
+        progress_calls = []
+        self.ns.update(STORE=store, SOURCE_ONLY=False, keys=keys, digests=digests,
+                       loc={k: ('pkg', 0) for k in keys}, rule_fps={}, cache_reasons={}, cache_hits={},
+                       PRE_STATS=collections.Counter(), progress=lambda *a, **kw: progress_calls.append((a, kw)))
+        exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), self.ns)
+
+        self.assertEqual(len(self.ns['cache_hits']), 30)
+        self.assertEqual(self.ns['NMISS'], 10)
+        self.assertEqual(self.ns['PRE_STATS']['hit'], 30)
+        self.assertEqual(self.ns['PRE_STATS']['miss'], 10)
+        self.assertEqual(self.ns['PRE_STATS']['code fingerprint changed: all rebuilt'], 3)
+        self.assertEqual(self.ns['PRE_STATS']['rule changed'], 3)
+        self.assertEqual(self.ns['PRE_STATS']['new key'], 4)
+        self.assertEqual(len(progress_calls), len(keys))
+        self.assertNotIn('_cached_shader_names', self.ns)
+        self.assertNotIn('_missed_keys', self.ns)
+        self.assertNotIn('_miss_meta', self.ns)
+        # Startup: 1 prefix scan on main + 1 batched metadata query on main; 1 prefix scan on readonly; 0 queries on older!
+        self.assertEqual(len(main_sql), 2, f'unexpected main SQL queries at startup: {main_sql}')
+        self.assertEqual(len(ro_sql), 1, f'unexpected readonly SQL queries at startup: {ro_sql}')
+        self.assertEqual(older_sql, [], f'older must not be queried at startup: {older_sql}')
+
+        # Restore all 30 hits using the saved startup matches: 0 STORE.names queries, 1 batched query per hit.
+        main_sql.clear(); ro_sql.clear(); older_sql.clear()
+        for k in keys[:30]:
+            self.assertTrue(self.ns['restore_cache'](k, digests[k], found=self.ns['cache_hits'][k]))
+        self.assertEqual(len(main_sql), 30, f'expected 1 batched query per hit on main: {len(main_sql)}')
+        self.assertEqual(len(ro_sql), 10, f'expected 1 batched fallback query per readonly hit: {len(ro_sql)}')
+        self.assertEqual(older_sql, [])
+        self.assertEqual(json.loads((Path(self.ns['out']) / f'{keys[0]}_b.json').read_text())['chain'], 'test-chain')
+        self.assertEqual((ios_dir / f'{keys[25]}_b.metallib').read_bytes(), f'lib-ios-{keys[25]}'.encode())
 
     def test_cache_without_analysis_source_is_a_miss(self):
         self.ns.update(TARGETS={'ios'}, IOSOUT=str(Path(self.tmp.name) / 'ios'))

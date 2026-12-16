@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,6 +314,34 @@ static int parse_mem_cond(const char *spec, mem_cond_t *c) {
     return 1;
 }
 
+static int is_safe_ach_id(const char *id) {
+    if (!id || !*id) return 0;
+    if (!strcmp(id, ".") || !strcmp(id, "..")) return 0;
+    if (strstr(id, "..") != NULL) return 0;
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        unsigned char ch = *p;
+        if (!(isalnum(ch) || ch == '.' || ch == '_' || ch == '-')) return 0;
+    }
+    return 1;
+}
+
+static int is_safe_save_relpath(const char *rel) {
+    if (!rel || !*rel) return 0;
+    if (rel[0] == '/' || rel[0] == '\\') return 0;
+    const char *seg = rel;
+    for (const char *p = rel; ; p++) {
+        if (*p == '\\') return 0;
+        if (*p == '/' || *p == '\0') {
+            size_t len = (size_t)(p - seg);
+            if (len == 0) return 0;
+            if ((len == 1 && seg[0] == '.') || (len == 2 && seg[0] == '.' && seg[1] == '.')) return 0;
+            if (*p == '\0') break;
+            seg = p + 1;
+        }
+    }
+    return 1;
+}
+
 static int parse_save_cond(const char *spec, save_cond_t *c) {
     memset(c, 0, sizeof *c);
     char buf[256];
@@ -322,7 +351,7 @@ static int parse_save_cond(const char *spec, save_cond_t *c) {
         c->kind = SAVE_EXISTS;
         strlcpy(c->relpath, buf + 7, sizeof c->relpath);
         trim_ws(c->relpath);
-        return c->relpath[0] != 0;
+        return is_safe_save_relpath(c->relpath);
     }
     if (!strncmp(buf, "contains:", 9)) {
         char *p = buf + 9;
@@ -332,7 +361,7 @@ static int parse_save_cond(const char *spec, save_cond_t *c) {
         c->kind = SAVE_CONTAINS;
         strlcpy(c->relpath, p, sizeof c->relpath); trim_ws(c->relpath);
         strlcpy(c->substr, sep + 1, sizeof c->substr);
-        return c->relpath[0] != 0 && c->substr[0] != 0;
+        return is_safe_save_relpath(c->relpath) && c->substr[0] != 0;
     }
     // <type>:<relpath>@<offset><op><val>
     char *colon = strchr(buf, ':');
@@ -345,6 +374,7 @@ static int parse_save_cond(const char *spec, save_cond_t *c) {
     *at = 0;
     c->kind = SAVE_OFFSET;
     strlcpy(c->relpath, rest, sizeof c->relpath); trim_ws(c->relpath);
+    if (!is_safe_save_relpath(c->relpath)) return 0;
     char *expr = at + 1;
     size_t oplen = 0;
     const char *opp = find_op(expr, &c->op, &oplen);
@@ -359,7 +389,7 @@ static int parse_save_cond(const char *spec, save_cond_t *c) {
     c->ival = strtoll(val_s, NULL, 0);
     c->uval = strtoull(val_s, NULL, 0);
     c->fval = strtod(val_s, NULL);
-    return c->relpath[0] != 0;
+    return 1;
 }
 
 static void parse_trigger(ach_entry_t *e, const char *trig) {
@@ -395,7 +425,14 @@ static void parse_trigger(ach_entry_t *e, const char *trig) {
         while (cur && *cur && e->nsave < ACH_CONDS_MAX) {
             char *amp = strstr(cur, "&&");
             if (amp) *amp = 0;
-            if (parse_save_cond(cur, &e->save[e->nsave])) e->nsave++;
+            trim_ws(cur);
+            if (*cur) {
+                if (!parse_save_cond(cur, &e->save[e->nsave])) {
+                    e->nsave = 0;
+                    return;
+                }
+                e->nsave++;
+            }
             cur = amp ? amp + 2 : NULL;
         }
         if (e->nsave > 0) g_has_save = 1;
@@ -453,7 +490,7 @@ static int parse_tsv_locked(char *buf, const char *path) {
         }
         if (nc < 3) continue;
         trim_ws(cols[0]); trim_ws(cols[1]); trim_ws(cols[2]);
-        if (!cols[0][0] || !cols[1][0]) continue;
+        if (!cols[0][0] || !cols[1][0] || !is_safe_ach_id(cols[0])) continue;
         int idx = find_ach_locked(cols[0]);
         if (idx < 0) {
             if (g_nach >= ACH_MAX) continue;
@@ -582,7 +619,7 @@ static void parse_state_locked(char *buf) {
             g_ach[idx].info.unlocked = 1;
             g_ach[idx].info.unlocked_at = ts;
             restored++;
-        } else if (g_nach < ACH_MAX && id[0]) {
+        } else if (g_nach < ACH_MAX && is_safe_ach_id(id)) {
             // Preserve unlocks even if an auto-discovered achievement hasn't fired yet
             ach_entry_t *e = &g_ach[g_nach++];
             memset(e, 0, sizeof *e);
@@ -616,7 +653,7 @@ int dm_ach_unlock_id(const char *id) {
             break;
         }
     }
-    if (idx < 0 && g_nach < ACH_MAX) {
+    if (idx < 0 && g_nach < ACH_MAX && is_safe_ach_id(id)) {
         // Auto-register hooked achievement IDs for games without a hand-written catalog
         idx = g_nach++;
         ach_entry_t *e = &g_ach[idx];
@@ -774,14 +811,27 @@ void dm_ach_present(void) {
 // ---------- Trigger 3: Save-file watcher ----------
 
 static int eval_save_cond(const char *dir, const save_cond_t *c) {
-    if (!dir || !*dir) return 0;
-    char full[1024];
-    snprintf(full, sizeof full, "%s/%s", dir, c->relpath);
+    if (!dir || !*dir || !is_safe_save_relpath(c->relpath)) return 0;
+    char full[PATH_MAX];
+    int n = snprintf(full, sizeof full, "%s/%s", dir, c->relpath);
+    if (n < 0 || (size_t)n >= sizeof full) return 0;
+
+    char real_dir[PATH_MAX];
+    char real_target[PATH_MAX];
+    if (!realpath(dir, real_dir) || !realpath(full, real_target)) return 0;
+    size_t dlen = strlen(real_dir);
+    if (dlen == 0) return 0;
+    if (dlen == 1 && real_dir[0] == '/') {
+        if (real_target[0] != '/' || real_target[1] == '\0') return 0;
+    } else {
+        if (strncmp(real_target, real_dir, dlen) != 0 || real_target[dlen] != '/') return 0;
+    }
+
     struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (stat(real_target, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     if (c->kind == SAVE_EXISTS) return 1;
 
-    FILE *fp = fopen(full, "rb");
+    FILE *fp = fopen(real_target, "rb");
     if (!fp) return 0;
     int ok = 0;
     if (c->kind == SAVE_OFFSET) {

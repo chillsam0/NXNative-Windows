@@ -124,6 +124,102 @@ class Archive(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'runs past the table'):
             rpf6.Rpf(self.path, KEY)
 
+    def _write_unencrypted_archive(self, entries, name_strings, data=b'payload'):
+        data_at = 0x800
+        table = b''.join(struct.pack('>5I', *e) for e in entries)
+        table += bytes(-len(table) % 16)
+        names = b'\0\0\0\0' + b''.join(s.encode('ascii') + b'\0' for s in name_strings)
+        names += bytes(-len(names) % 16)
+        names_at = 0x10 + len(table)
+        d = bytearray(data_at + max(0x100, len(data)))
+        d[:16] = rpf6.MAGIC + struct.pack('>3I', len(entries), names_at // 8, 0)
+        d[0x10:0x10 + len(table)] = table
+        d[names_at:names_at + len(names)] = names
+        d[data_at:data_at + len(data)] = data
+        Path(self.path).write_bytes(bytes(d))
+
+    def test_unsafe_entry_names_are_rejected(self):
+        data = b'canary'
+        for bad in ('../rpf6_canary.txt', 'a/../../escape.txt', '..\\escape.txt', '/tmp/escape.txt', '.', '..', 'C:escape.txt'):
+            with self.subTest(bad=bad):
+                entries = [
+                    (0, 0, 0x80000001, 1, 0),
+                    (rpf6.joaat(bad), len(data), 0x800 // 8, len(data), 0),
+                ]
+                self._write_unencrypted_archive(entries, [bad], data)
+                with self.assertRaises(ValueError) as ctx:
+                    rpf6.Rpf(self.path, KEY)
+                self.assertIn(self.path, str(ctx.exception))
+                self.assertIn(repr(bad), str(ctx.exception))
+
+    def test_unsafe_nested_directory_traversal_is_rejected(self):
+        data = b'escape'
+        entries = [
+            (0, 0, 0x80000001, 1, 0),                                   # root -> a
+            (rpf6.joaat('a'), 0, 0x80000002, 1, 0),                     # a -> ..
+            (rpf6.joaat('..'), 0, 0x80000003, 1, 0),                    # .. -> ..
+            (rpf6.joaat('..'), 0, 0x80000004, 1, 0),                    # .. -> escape.txt
+            (rpf6.joaat('escape.txt'), len(data), 0x800 // 8, len(data), 0),
+        ]
+        self._write_unencrypted_archive(entries, ['a', '..', 'escape.txt'], data)
+        with self.assertRaises(ValueError) as ctx:
+            rpf6.Rpf(self.path, KEY)
+        self.assertIn(self.path, str(ctx.exception))
+        self.assertIn("'..'", str(ctx.exception))
+
+    def test_unknown_hash_falls_back_to_hex_name(self):
+        data = b'anon'
+        entries = [
+            (0, 0, 0x80000001, 1, 0),
+            (0xdeadbeef, len(data), 0x800 // 8, len(data), 0),
+        ]
+        self._write_unencrypted_archive(entries, [], data)
+        r = rpf6.Rpf(self.path, KEY)
+        self.assertEqual([e[0] for e in r.files], ['#deadbeef'])
+
+    def test_extract_path_confines_destination(self):
+        out = os.path.join(self.tmp.name, 'out')
+        os.makedirs(out)
+        out_root = os.path.realpath(out)
+
+        self.assertEqual(rpf6.extract_path(out, 'a.txt'), os.path.join(out_root, 'a.txt'))
+        self.assertEqual(rpf6.extract_path(out, 'dir/b.bin'), os.path.join(out_root, 'dir', 'b.bin'))
+        self.assertEqual(rpf6.extract_path(out, '#deadbeef'), os.path.join(out_root, '#deadbeef'))
+
+        canary = os.path.join(self.tmp.name, 'rpf6_canary.txt')
+        outside_escape = os.path.join(self.tmp.name, 'escape.txt')
+        bad_paths = (
+            '../rpf6_canary.txt',
+            'a/../../escape.txt',
+            '..\\escape.txt',
+            '/tmp/escape.txt',
+            'C:\\escape.txt',
+            'C:escape.txt',
+            '',
+            '.',
+            '..',
+            'dir/./b.bin',
+            'dir//b.bin',
+        )
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rpf6.extract_path(out, bad)
+        self.assertFalse(os.path.exists(canary))
+        self.assertFalse(os.path.exists(outside_escape))
+        self.assertFalse(os.path.exists('/tmp/escape.txt'))
+
+    def test_extract_path_rejects_symlink_escape(self):
+        out = os.path.join(self.tmp.name, 'out')
+        outside = os.path.join(self.tmp.name, 'outside')
+        os.makedirs(out)
+        os.makedirs(outside)
+        link = os.path.join(out, 'link')
+        os.symlink(outside, link)
+        with self.assertRaises(ValueError):
+            rpf6.extract_path(out, 'link/escape.txt')
+        self.assertFalse(os.path.exists(os.path.join(outside, 'escape.txt')))
+
 
 def adrp(a, rd, target):
     imm = ((target & ~0xfff) - (a & ~0xfff)) >> 12

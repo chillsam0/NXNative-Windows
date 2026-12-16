@@ -362,6 +362,136 @@ class Pfs0StorageTests {
         catch (InvalidDataException) { sawTamper = true; }
         Check(sawTamper);
     }
+    static byte[] BuildRomFs(string[] dirs, string fileName, byte[] payload) {
+        static int Align4(int n) => (n + 3) & ~3;
+        byte[][] dirNames = new byte[dirs.Length + 1][];
+        dirNames[0] = Array.Empty<byte>();
+        for (int i = 0; i < dirs.Length; i++) dirNames[i + 1] = Encoding.UTF8.GetBytes(dirs[i]);
+        int[] dirOff = new int[dirNames.Length];
+        int dmSize = 0;
+        for (int i = 0; i < dirNames.Length; i++) { dirOff[i] = dmSize; dmSize += 24 + Align4(dirNames[i].Length); }
+        byte[] fileNameBytes = Encoding.UTF8.GetBytes(fileName);
+        int fmSize = 32 + Align4(fileNameBytes.Length);
+        int dh = 0x50, dm = 0x60;
+        int fh = Align4(dm + dmSize);
+        int fm = fh + 0x10;
+        int fd = (fm + fmSize + 0xF) & ~0xF;
+        byte[] rom = new byte[fd + payload.Length];
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x00), 0x50);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x08), dh);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x10), 4);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x18), dm);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x20), dmSize);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x28), fh);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x30), 4);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x38), fm);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x40), fmSize);
+        BinaryPrimitives.WriteInt64LittleEndian(rom.AsSpan(0x48), fd);
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(dh), 0);
+        for (int i = 0; i < dirNames.Length; i++) {
+            int off = dm + dirOff[i];
+            uint parent = i == 0 ? 0u : (uint)dirOff[i - 1];
+            uint nextDir = i + 1 < dirNames.Length ? (uint)dirOff[i + 1] : 0xFFFFFFFFu;
+            uint firstFile = i + 1 == dirNames.Length ? 0u : 0xFFFFFFFFu;
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 0), parent);
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 4), 0xFFFFFFFFu);
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 8), nextDir);
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 12), firstFile);
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 16), nextDir);
+            BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(off + 20), (uint)dirNames[i].Length);
+            dirNames[i].CopyTo(rom, off + 24);
+        }
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(fh), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(fm + 0), (uint)dirOff[^1]);
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(fm + 4), 0xFFFFFFFFu);
+        BinaryPrimitives.WriteUInt64LittleEndian(rom.AsSpan(fm + 8), 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(rom.AsSpan(fm + 16), (ulong)payload.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(fm + 24), 0xFFFFFFFFu);
+        BinaryPrimitives.WriteUInt32LittleEndian(rom.AsSpan(fm + 28), (uint)fileNameBytes.Length);
+        fileNameBytes.CopyTo(rom, fm + 32);
+        payload.CopyTo(rom, fd);
+        return rom;
+    }
+    static void CheckExtractPathContainment(string tmp) {
+        byte[] marker = Encoding.UTF8.GetBytes("canary-payload");
+        string root = Path.Combine(tmp, "extract_guard");
+        Directory.CreateDirectory(root);
+
+        static void ExpectRejected(Action act, string badPath) {
+            try { act(); }
+            catch (InvalidDataException e) {
+                if (!e.Message.Contains(badPath)) throw new Exception($"unexpected message '{e.Message}' for '{badPath}'");
+                return;
+            }
+            throw new Exception($"expected InvalidDataException for '{badPath}'");
+        }
+
+        // 1. PFS0 Copy rejects backslash traversal and leading-backslash rooted paths, writing nothing.
+        foreach (string badName in new[] { "..\\canary_exefs.bin", "\\canary_exefs.bin", "sub\\..\\..\\canary_exefs.bin" }) {
+            string dst = Path.Combine(root, "pfs_" + Guid.NewGuid().ToString("N"));
+            string cmp = Path.Combine(root, "cmp_" + Guid.NewGuid().ToString("N"));
+            byte[] pfs = BuildPfs0((badName, marker));
+            Func<IFileSystem> open = () => { var fs = new PartitionFileSystem(); fs.Initialize(new MemoryStorage(pfs)).ThrowIfFailure(); return fs; };
+            ExpectRejected(() => P.Copy(open, dst, null), badName);
+            Check(!Directory.Exists(dst));
+            ExpectRejected(() => P.Copy(open, dst, cmp), badName);
+            Check(!Directory.Exists(dst) && !Directory.Exists(cmp));
+        }
+
+        // 2. RomFS Copy rejects backslash traversal, leading-backslash rooted paths, and parent-dir segments.
+        foreach (var (dirs, name, expectInMsg, expectNoDst) in new[] {
+            (Array.Empty<string>(), "..\\canary_romfs.txt", "..\\canary_romfs.txt", true),
+            (Array.Empty<string>(), "\\canary_romfs.txt", "\\canary_romfs.txt", true),
+            (Array.Empty<string>(), "sub\\..\\..\\canary_romfs.txt", "sub\\..\\..\\canary_romfs.txt", true),
+            (new[] { ".." }, "canary_romfs.txt", "/", true),
+        }) {
+            string dst = Path.Combine(root, "rom_" + Guid.NewGuid().ToString("N"));
+            byte[] rom = BuildRomFs(dirs, name, marker);
+            ExpectRejected(() => P.Copy(() => new RomFsFileSystem(new MemoryStorage(rom)), dst, null), expectInMsg);
+            if (expectNoDst) Check(!Directory.Exists(dst));
+            else Check(!Directory.EnumerateFiles(dst, "*", SearchOption.AllDirectories).Any());
+        }
+
+        // 3. RomFS Manifest rejects backslash traversal and leading-backslash rooted paths for .nro files.
+        foreach (string name in new[] { "..\\canary_manifest.nro", "\\canary_manifest.nro", "sub\\..\\..\\canary_manifest.nro" }) {
+            string mdir = Path.Combine(root, "man_" + Guid.NewGuid().ToString("N"));
+            byte[] rom = BuildRomFs(Array.Empty<string>(), name, marker);
+            ExpectRejected(() => P.Manifest(() => new RomFsFileSystem(new MemoryStorage(rom)), Path.Combine(mdir, "romfs_manifest.tsv")), name);
+            Check(!Directory.Exists(Path.Combine(mdir, "romfs_nro")));
+        }
+
+        // 4. Drive-rooted paths (e.g. C:/Temp/canary.txt): rejected on Windows, contained strictly inside dst on POSIX.
+        {
+            string dst = Path.Combine(root, "drive_copy");
+            byte[] rom = BuildRomFs(new[] { "C:", "Temp" }, "canary_drive.txt", marker);
+            Func<IFileSystem> open = () => new RomFsFileSystem(new MemoryStorage(rom));
+            if (OperatingSystem.IsWindows()) {
+                ExpectRejected(() => P.Copy(open, dst, null), "C:/Temp/canary_drive.txt");
+                Check(!Directory.Exists(dst));
+            } else {
+                P.Copy(open, dst, null);
+                Check(File.ReadAllBytes(Path.Combine(dst, "C:", "Temp", "canary_drive.txt")).SequenceEqual(marker));
+            }
+
+            string mdir = Path.Combine(root, "drive_manifest");
+            byte[] nroRom = BuildRomFs(new[] { "C:", "Temp" }, "canary_drive.nro", marker);
+            Func<IFileSystem> openNro = () => new RomFsFileSystem(new MemoryStorage(nroRom));
+            if (OperatingSystem.IsWindows()) {
+                ExpectRejected(() => P.Manifest(openNro, Path.Combine(mdir, "romfs_manifest.tsv")), "C:/Temp/canary_drive.nro");
+                Check(!Directory.Exists(Path.Combine(mdir, "romfs_nro")));
+            } else {
+                P.Manifest(openNro, Path.Combine(mdir, "romfs_manifest.tsv"));
+                Check(File.ReadAllBytes(Path.Combine(mdir, "romfs_nro", "C:", "Temp", "canary_drive.nro")).SequenceEqual(marker));
+            }
+        }
+
+        // 5. Direct SafeExtractPath checks for NUL bytes, empty paths, and dot segments.
+        foreach (string bad in new[] { "", "/", "/.", "/..", "/a/../b", "/a//b", "/foo\0bar", "/..\\x", "/\\x" })
+            ExpectRejected(() => P.SafeExtractPath(root, bad), bad);
+        Check(!File.Exists(Path.Combine(root, "canary_exefs.bin")));
+        Check(!File.Exists(Path.Combine(root, "canary_romfs.txt")));
+        Check(!File.Exists(Path.Combine(root, "canary_manifest.nro")));
+    }
     static void Main() {
         ReadPackage(true); ReadPackage(false);
         byte[] empty = new byte[16]; "PFS0"u8.CopyTo(empty);
@@ -410,6 +540,7 @@ class Pfs0StorageTests {
                 }
             }
             CheckLiteralRomFsModes(tmp);
+            CheckExtractPathContainment(tmp);
             CheckPatchKeepsData();
             CheckSparseHtmlExtraction(tmp);
         } finally { Console.SetOut(saved); Directory.Delete(tmp, true); }

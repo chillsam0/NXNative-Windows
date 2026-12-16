@@ -84,9 +84,13 @@ private struct LauncherView: View {
             // Landscape: the game's tile, name and Play on the left third, the settings beside them; upright (Rotation, an iPad turned), the header above the settings
             if geometry.size.width >= geometry.size.height {
                 HStack(spacing: 0) {
-                    header(icon: 96)
-                        .padding(16)
-                        .frame(width: geometry.size.width / 3, height: geometry.size.height)
+                    ScrollView {
+                        header(icon: 96)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(width: geometry.size.width / 3, height: geometry.size.height)
                     settingsPane.frame(width: geometry.size.width * 2 / 3)
                 }
             } else {
@@ -145,6 +149,10 @@ private struct LauncherView: View {
         }
         .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
+        .onChange(of: cloudNote) { _, new in postAccessibilityAnnouncement(new) }
+        .onChange(of: checking) { _, isChecking in
+            if isChecking { postAccessibilityAnnouncement("Checking the cloud save…") }
+        }
     }
 
     private func refreshCloudSaves() {
@@ -160,6 +168,7 @@ private struct LauncherView: View {
             GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
                 .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
+                .accessibilityAddTraits(.isHeader)
             Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
@@ -222,8 +231,10 @@ private struct LauncherView: View {
                 Button(action: closeAdvanced) {
                     Label("Back", systemImage: "chevron.left")
                 }
+                .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Back to game settings")
                 Text("Advanced settings").font(.headline).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)

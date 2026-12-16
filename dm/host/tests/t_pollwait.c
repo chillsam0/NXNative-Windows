@@ -122,7 +122,7 @@ static void *signal_type2_helper(void *unused) {
 static void hook_check_not_waiter(void) {
     thr_t *me = pthread_getspecific(g_keythr);
     g_lock();
-    assert(me && me->wkind == 0 && !g_wait);
+    assert(me && me->wkind == 0 && !me->wbucket && !pick(3, (uint64_t)&addr_word));
     g_unlock();
     pthread_t s;
     assert(!pthread_create(&s, NULL, signal_type2_helper, NULL));
@@ -160,7 +160,8 @@ static void *signaller(void *unused) {
     (void)unused;
     g_lock();
     while (!waiter_ready) g_cond_wait(&ready_cv, NULL);
-    assert(g_wait && g_wait->wkind == 2 && g_wait->wkey == (uint64_t)&condition_key);
+    thr_t *w = pick(2, (uint64_t)&condition_key);
+    assert(w && w->wkind == 2 && w->wkey == (uint64_t)&condition_key);
     g_unlock();
     uint64_t r[32] = {(uint64_t)&condition_key, 1}; svc_thread(0x1D, r);
     return NULL;

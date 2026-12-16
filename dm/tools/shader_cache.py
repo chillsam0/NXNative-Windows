@@ -60,9 +60,17 @@ def _blob_cols(db, schema='main'):
     return {r[1] for r in db.execute(f'PRAGMA {schema}.table_info(blob)')}
 
 
+_BATCH_CHUNK = 500   # below SQLite's SQLITE_MAX_VARIABLE_NUMBER (999 on older builds)
+
+
 def _get_sql(v2, with_hash=False):
     cols = ('b.hash, b.codec, b.payload' if with_hash else 'b.codec, b.payload') if v2 else ('b.hash, 0, b.data' if with_hash else '0, b.data')
     return f'SELECT {cols} FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?'
+
+
+def _get_many_sql(v2, count, with_hash=False):
+    cols = ('e.name, b.hash, b.codec, b.payload' if with_hash else 'e.name, b.codec, b.payload') if v2 else ('e.name, b.hash, 0, b.data' if with_hash else 'e.name, 0, b.data')
+    return f'SELECT {cols} FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name IN ({",".join("?" * count)})'
 
 
 def generations(folder):
@@ -131,6 +139,33 @@ class _ReadOnly:
         row, _, v2 = self._fetch(name, set(), with_hash=True)
         return (bytes(row[0]), row[1], bytes(row[2]), v2) if row is not None else None
 
+    def get_blobs(self, names):   # {name: (hash, codec, payload, from_v2)} without decoding, asking files in order
+        remaining = [n for n in dict.fromkeys(names) if self.shared(n)]
+        if not remaining: return {}
+        found = {}
+        with self.lock:
+            i = 0
+            while i < len(self.dbs) and remaining:
+                cand = self.dbs[i][1]
+                cand_found = {}
+                try:
+                    v2 = self._v2.get(cand)
+                    if v2 is None:
+                        cols = _blob_cols(cand)
+                        v2 = True if 'payload' in cols else False if 'data' in cols else True
+                        if cols: self._v2[cand] = v2
+                    for off in range(0, len(remaining), _BATCH_CHUNK):
+                        chunk = remaining[off:off + _BATCH_CHUNK]
+                        for name, digest, codec, payload in cand.execute(_get_many_sql(v2, len(chunk), with_hash=True), chunk).fetchall():
+                            cand_found[name] = (bytes(digest), codec, bytes(payload), v2)
+                except sqlite3.Error as e:
+                    self._failed(i, e)
+                    continue
+                found.update(cand_found)
+                remaining = [n for n in remaining if n not in found]
+                i += 1
+        return found
+
     def _drop(self, db, e):
         with self.lock:
             for idx, (_, cand) in enumerate(self.dbs):
@@ -156,6 +191,7 @@ class _ReadOnly:
     def has(self, name): return self.shared(name) and any(rows for rows in self._each('SELECT 1 FROM entry WHERE name=?', name))
 
     def names(self, prefix):
+        if not any(prefix.startswith(p) or p.startswith(prefix) for p in self.prefixes): return set()
         return {n for rows in self._each('SELECT name FROM entry WHERE name>=? AND name<?', prefix, prefix + '\U0010ffff') for n, in rows if self.shared(n)}
 
     def close(self):
@@ -317,6 +353,56 @@ class Store(_Files):
         self.put_blob(name, digest, RAW, data)
         return RAW, data, data
 
+    def _local_raw_many(self, names):   # {name: (codec, payload)} from this file alone
+        unique = list(dict.fromkeys(names))
+        if not unique: return {}
+        found, ok = {}, False
+        with self._reader() as db:
+            if db is not None:
+                try:
+                    for off in range(0, len(unique), _BATCH_CHUNK):
+                        chunk = unique[off:off + _BATCH_CHUNK]
+                        for name, codec, payload in db.execute(_get_many_sql(self.v2, len(chunk)), chunk).fetchall():
+                            found[name] = (codec, bytes(payload))
+                    ok = True
+                except sqlite3.Error:
+                    found.clear()   # asked again below, on the one connection, which also finds a damaged file
+        if not ok:
+            with self.lock:
+                try:
+                    for off in range(0, len(unique), _BATCH_CHUNK):
+                        chunk = unique[off:off + _BATCH_CHUNK]
+                        for name, codec, payload in self.db.execute(_get_many_sql(self.v2, len(chunk)), chunk).fetchall():
+                            found[name] = (codec, bytes(payload))
+                except sqlite3.DatabaseError as e:
+                    if not self._damage(e): raise
+                    return {}
+        return found
+
+    def _adopt_older_many(self, names):   # verify and copy matching older-generation entries in one batch; returns {name: (codec, payload, data)}
+        if not self.older: return {}
+        blobs = self.older.get_blobs(names)
+        if not blobs: return {}
+        out, to_put = {}, []
+        for name, (digest, codec, payload, from_v2) in blobs.items():
+            try: data = _decode(codec, payload)
+            except Exception as e:
+                if not (isinstance(e, RuntimeError) or (zstd is not None and isinstance(e, zstd.ZstdError))): raise
+                if (adopted := self._adopt_older(name)) is not None: out[name] = adopted
+                continue
+            if self.v2:
+                if not from_v2: codec, payload = _encode(data)   # migrating legacy v1 raw blob into v2 compressed cache
+                to_put.append((name, digest, codec, payload))
+                out[name] = (codec, payload, data)
+            else:
+                to_put.append((name, digest, RAW, data))
+                out[name] = (RAW, data, data)
+        if to_put:
+            with self.batch():
+                for name, digest, codec, payload in to_put:
+                    self.put_blob(name, digest, codec, payload)
+        return out
+
     def get_raw(self, name):
         """(codec, payload) without decoding local or read-only hits in this process (for Served -> Remote). Copies an older generation's verified blob into this file without re-compressing v2->v2"""
         raw = self._local_raw(name)
@@ -324,6 +410,21 @@ class Store(_Files):
         if (adopted := self._adopt_older(name)) is not None: return adopted[0], adopted[1]
         if self.readonly and (got := self.readonly.get_blob(name)) is not None: return got[1], got[2]
         return None
+
+    def get_raw_many(self, names):
+        """{name: (codec, payload)} without decoding local or read-only hits in this process (for Served -> Remote)."""
+        unique = list(dict.fromkeys(names))
+        if not unique: return {}
+        result = self._local_raw_many(unique)
+        missing = [n for n in unique if n not in result]
+        if missing and self.older:
+            for name, (codec, payload, _) in self._adopt_older_many(missing).items():
+                result[name] = (codec, payload)
+            missing = [n for n in missing if n not in result]
+        if missing and self.readonly:
+            for name, (_, codec, payload, _) in self.readonly.get_blobs(missing).items():
+                result[name] = (codec, payload)
+        return result
 
     def get_raw_group(self, names):
         """A split library needs every piece. Stop at the first miss."""
@@ -346,6 +447,32 @@ class Store(_Files):
                 raise
         if (adopted := self._adopt_older(name)) is not None: return adopted[2]
         return self.readonly.get(name) if self.readonly else None
+
+    def get_many(self, names):
+        """{name: bytes} for found names. Entries an older generation holds are verified and copied into this file first."""
+        unique = list(dict.fromkeys(names))
+        if not unique: return {}
+        local = self._local_raw_many(unique)
+        result = {}
+        for name, (codec, payload) in local.items():
+            try: result[name] = _decode(codec, payload)
+            except Exception as e:
+                if zstd is not None and isinstance(e, zstd.ZstdError):
+                    with self.lock: self._damage(e, force=True)
+                    return {}
+                raise
+        missing = [n for n in unique if n not in result]
+        if missing and self.older:
+            for name, (_, _, data) in self._adopt_older_many(missing).items():
+                result[name] = data
+            missing = [n for n in missing if n not in result]
+        if missing and self.readonly:
+            for name, (_, codec, payload, _) in self.readonly.get_blobs(missing).items():
+                try: result[name] = _decode(codec, payload)
+                except Exception as e:
+                    if not (isinstance(e, RuntimeError) or (zstd is not None and isinstance(e, zstd.ZstdError))): raise
+                    if (val := self.readonly.get(name)) is not None: result[name] = val
+        return result
 
     def names(self, prefix):   # the set of names starting with prefix
         local = {r[0] for r in self._run('SELECT name FROM entry WHERE name>=? AND name<?', prefix, prefix + '\U0010ffff')}
@@ -692,7 +819,7 @@ class Served:
     where that worker's thread stood when the build finished its shaders in threads, on the one connection and under its lock. A worker's batch is that thread's batch, so it is whole
     or absent as before, and is rolled back when the worker dies inside it.
     Made before the fork; start() here once every worker is forked (it starts threads); worker() in each worker gives its store (get, has, names, put, put_file, to_file, delete_prefix, batch, full)"""
-    OPS = ('get', 'get_raw', 'get_raw_group', 'has', 'names', 'blob_ids', 'put', 'put_many', 'put_many_prepared', 'put_link', 'put_blob', 'delete_prefix')
+    OPS = ('get', 'get_raw', 'get_raw_group', 'get_raw_many', 'has', 'names', 'blob_ids', 'put', 'put_many', 'put_many_prepared', 'put_link', 'put_blob', 'delete_prefix')
 
     def __init__(self, store, n):
         self.store = store
@@ -798,6 +925,16 @@ class Remote(_Files):
     def get(self, name):
         raw = self._call('get_raw', name)
         return self._unpack(name, raw)
+
+    def get_many(self, names):
+        unique = list(dict.fromkeys(names))
+        if not unique: return {}
+        raw = self._call('get_raw_many', unique)
+        out = {}
+        for name, blob in raw.items():
+            data = self._unpack(name, blob)
+            if data is not None: out[name] = data
+        return out
 
     def restore_group(self, names, paths):
         """One worker round trip instead of separate has and get calls for every piece."""

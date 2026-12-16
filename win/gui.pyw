@@ -22,6 +22,8 @@ PSO_TARGETS = ('Auto', '26.0', '27.0')
 BG, CARD, FIELD, FIELD_HI, BORDER = '#09090c', '#131318', '#1b1b22', '#25252f', '#26262f'
 TEXT, MUTED, FAINT = '#f6f4f8', '#a19eaf', '#5f5c6c'
 PINK, PINK_HI, PINK_LO, PINK_DEEP = '#ff2e88', '#ff63a8', '#d81b6e', '#2a0d1d'
+FOCUS_COLOR = PINK_HI
+FOCUS_THICKNESS = 2
 GRAD = ((0xff, 0x2e, 0x88), (0xe8, 0x1c, 0x78))       # the Build button: pink with a slight fall-off, no second hue
 GRAD_HI = ((0xff, 0x4d, 0x9a), (0xf2, 0x2c, 0x86))
 OK, BAD = '#46e0a0', '#ff5c7a'
@@ -154,6 +156,10 @@ def duration(seconds):
     return f'{int(seconds) // 60}:{int(seconds) % 60:02d}'
 
 
+def focus_style(bg=BG, thickness=FOCUS_THICKNESS):
+    return dict(highlightthickness=thickness, highlightbackground=bg, highlightcolor=FOCUS_COLOR)
+
+
 def rounded(c, x1, y1, x2, y2, r, **kw):
     r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
@@ -164,8 +170,8 @@ def rounded(c, x1, y1, x2, y2, r, **kw):
 class Surface(tk.Canvas):
     """A rounded card: the canvas draws the card, self.body (a Frame) holds the content and sets the card's height"""
     def __init__(self, master, pad=18, radius=16, fill=CARD, outline=BORDER, bg=BG):
-        super().__init__(master, bg=bg, highlightthickness=0, bd=0, height=10)
-        self.pad, self.radius, self.fill, self.outline = pad, radius, fill, outline
+        super().__init__(master, bg=bg, highlightthickness=0, bd=0, height=10, takefocus=0)
+        self.pad, self.radius, self.fill, self.outline, self.outline_width = pad, radius, fill, outline, 1
         self.body = tk.Frame(self, bg=fill)
         self.win = self.create_window(pad, pad, window=self.body, anchor='nw')
         self.bind('<Configure>', self._layout); self.body.bind('<Configure>', self._fit)
@@ -173,7 +179,9 @@ class Surface(tk.Canvas):
     def _layout(self, e=None):
         w, h = self.winfo_width(), self.winfo_height()
         self.delete('card'); self.itemconfigure(self.win, width=max(1, w - 2 * self.pad))
-        rounded(self, 1, 1, w - 1, h - 1, self.radius, fill=self.fill, outline=self.outline, tags='card'); self.tag_lower('card')
+        ow = getattr(self, 'outline_width', 1)
+        ins = 2 if ow > 1 else 1
+        rounded(self, ins, ins, w - ins, h - ins, self.radius, fill=self.fill, outline=self.outline, width=ow, tags='card'); self.tag_lower('card')
 
     def _fit(self, e=None):   # the card's height follows its content's requested height (the content of a too-short canvas is unmapped and reports no size)
         if not self.winfo_exists() or not self.body.winfo_exists():
@@ -195,127 +203,98 @@ class Surface(tk.Canvas):
             if c.winfo_exists() and isinstance(c, Surface): c._fit()
 
 
-def _bind_activate(widget):
-    """Ensure Enter activates ttk buttons/radios in addition to Space."""
-    widget.bind('<Return>', lambda e: (widget.invoke(), 'break')[1])
-    widget.bind('<KP_Enter>', lambda e: (widget.invoke(), 'break')[1])
+class Link(tk.Label):
+    def __init__(self, master, text, command, color=PINK, bg=CARD, size=9, weight='bold'):
+        style = 'bold underline' if weight == 'bold' else 'underline'
+        super().__init__(master, text=text, fg=color, bg=bg, font=(FONT, size, style), cursor='hand2',
+                         padx=6, pady=4, takefocus=1, **focus_style(bg))
+        self.base, self._focused = color, False
+        self.bind('<Button-1>', lambda e: command())
+        self.bind('<Enter>', lambda e: self.configure(fg=PINK_HI))
+        self.bind('<Leave>', lambda e: self.configure(fg=PINK_HI if self._focused else self.base))
+        self.bind('<FocusIn>', self._on_focus_in)
+        self.bind('<FocusOut>', self._on_focus_out)
 
+    def _on_focus_in(self, e=None):
+        self._focused = True
+        self.configure(fg=PINK_HI)
 
-class Link(ttk.Button):
-    _styles = set()
-
-    def __init__(self, master, text, command, color=PINK, bg=CARD, size=9):
-        self._color, self._bg, self._size = color, bg, size
-        style = self._style_for(master, color, bg, size)
-        super().__init__(master, text=text, command=command, style=style, cursor='hand2', takefocus=True)
-        _bind_activate(self)
-
-    @classmethod
-    def _style_for(cls, master, color, bg, size):
-        key = f'L_{color.lstrip("#")}_{bg.lstrip("#")}_{size}.Link.TButton'
-        if key not in cls._styles:
-            st = ttk.Style(master)
-            st.configure(key, foreground=color, background=bg, bordercolor=bg, lightcolor=bg, darkcolor=bg,
-                         font=(FONT, size, 'bold'), relief='flat', borderwidth=1, padding=(4, 2),
-                         focuscolor=PINK, focusthickness=2)
-            st.map(key,
-                   foreground=[('active', PINK_HI), ('pressed', PINK_HI), ('focus', PINK_HI)],
-                   background=[('active', bg), ('pressed', bg), ('focus', bg)],
-                   bordercolor=[('focus', PINK), ('!focus', bg)])
-            cls._styles.add(key)
-        return key
-
-    def configure(self, cnf=None, **kw):
-        fg = kw.pop('fg', kw.pop('foreground', None))
-        if isinstance(cnf, dict):
-            cnf = dict(cnf)
-            fg = cnf.pop('fg', cnf.pop('foreground', fg))
-        if fg is not None:
-            self._color = fg
-            kw['style'] = self._style_for(self, self._color, self._bg, self._size)
-        return super().configure(cnf, **kw) if cnf is not None else super().configure(**kw)
-
-    config = configure
+    def _on_focus_out(self, e=None):
+        self._focused = False
+        self.configure(fg=self.base)
 
 
 class Ghost(ttk.Button):
     """A compact styled outline button backed by native ttk.Button"""
     def __init__(self, master, text, command, bg=CARD, height=32):
-        pad_y = max(3, (height - 20) // 2)
-        super().__init__(master, text=text, command=command, style='Ghost.TButton', cursor='hand2', takefocus=True)
-        if pad_y != 6:
-            st = ttk.Style(master)
-            key = f'Ghost{height}.Ghost.TButton'
-            st.configure(key, padding=(14, pad_y))
-            super().configure(style=key)
-        _bind_activate(self)
+        w = int(len(text) * 7.4) + 34
+        super().__init__(master, width=w, height=height, bg=bg, highlightthickness=0, cursor='hand2', takefocus=1)
+        self.text, self.command, self.hover, self.focused = text, command, False, False
+        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False)); self.bind('<ButtonRelease-1>', lambda e: self.command())
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
+        self._draw()
+    def _h(self, v): self.hover = v; self._draw()
+    def _f(self, v): self.focused = v; self._draw()
+    def _draw(self):
+        self.delete('all'); w, h = int(self['width']), int(self['height'])
+        ins = 2 if self.focused else 1
+        outline = FOCUS_COLOR if self.focused else (PINK if self.hover else BORDER)
+        width = FOCUS_THICKNESS if self.focused else 1
+        rounded(self, ins, ins, w - ins, h - ins, h // 2, fill=FIELD_HI if self.hover else FIELD, outline=outline, width=width)
+        self.create_text(w // 2, h // 2, text=self.text, fill=TEXT, font=(FONT, 9, 'bold'))
 
 
 class Badge(tk.Canvas):
     def __init__(self, master, text, bg=CARD, size=34, fill=PINK_DEEP, fg=PINK):
-        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0)
+        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0, takefocus=0)
         rounded(self, 1, 1, size - 1, size - 1, 10, fill=fill, outline='')
         self.create_text(size // 2, size // 2, text=text, fill=fg, font=(FONT_D, 8 if len(text) > 2 else 10, 'bold'))
 
 
-class Choice(ttk.Radiobutton):
-    """A selectable radio tile backed by native ttk.Radiobutton"""
-    def __init__(self, master, title, sub, command, variable=None, value=None):
-        self._var = variable
-        self._val = value
-        self._selected = False
-        kw = dict(text=f'{title}\n{sub}', command=command, style='Choice.TRadiobutton', cursor='hand2', takefocus=True)
-        if variable is not None:
-            kw['variable'] = variable
-            kw['value'] = value
-        super().__init__(master, **kw)
-        _bind_activate(self)
-        self.bind('<Left>', lambda e: self._step(-1))
-        self.bind('<Up>', lambda e: self._step(-1))
-        self.bind('<Right>', lambda e: self._step(1))
-        self.bind('<Down>', lambda e: self._step(1))
+class Choice(Surface):
+    """A selectable tile: a radio mark, a title and one line; the selected one has a pink outline"""
+    def __init__(self, master, title, sub, command):
+        super().__init__(master, pad=14, radius=12, fill=FIELD, outline=BORDER, bg=CARD)
+        self.configure(takefocus=1)
+        self.command, self.selected, self.focused = command, False, False
+        b = self.body
+        self.mark = tk.Canvas(b, width=18, height=18, bg=FIELD, highlightthickness=0, takefocus=0); self.mark.pack(side='left', anchor='n', pady=(1, 0))
+        t = tk.Frame(b, bg=FIELD); t.pack(side='left', padx=(10, 0), fill='x', expand=True)
+        t1 = tk.Label(t, text=title, bg=FIELD, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w'); t1.pack(fill='x')
+        t2 = tk.Label(t, text=sub, bg=FIELD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=290); t2.pack(fill='x')
+        for w in (self, b, self.mark, t, t1, t2):
+            w.configure(cursor='hand2'); w.bind('<Button-1>', lambda e: self.command())
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
         self.select(False)
 
-    def _step(self, delta):
-        siblings = [w for w in self.master.winfo_children() if isinstance(w, Choice) and w._var is self._var]
-        if len(siblings) < 2:
-            return None
-        target = siblings[(siblings.index(self) + delta) % len(siblings)]
-        target.focus_set()
-        target.invoke()
-        return 'break'
+    def _f(self, v):
+        self.focused = v
+        self.outline = FOCUS_COLOR if v else (PINK if self.selected else BORDER)
+        self.outline_width = FOCUS_THICKNESS if v else 1
+        self._layout()
 
     def select(self, on):
-        self._selected = bool(on)
-        if self._var is not None and on:
-            self._var.set(self._val)
-        self.configure(style='Selected.Choice.TRadiobutton' if on else 'Choice.TRadiobutton')
+        self.selected = on
+        self.outline = FOCUS_COLOR if self.focused else (PINK if on else BORDER)
+        self.outline_width = FOCUS_THICKNESS if self.focused else 1
+        self._layout()
+        m = self.mark; m.delete('all')
+        m.create_oval(2, 2, 16, 16, outline=PINK if on else FAINT, width=1.5)
+        if on: m.create_oval(6, 6, 12, 12, fill=PINK, outline='')
 
 
 class BuildButton(ttk.Frame):
     """The main action: a native ttk.Button for ready/done/disabled and a ttk.Progressbar + label while running"""
     H = 58
     def __init__(self, master, command):
-        super().__init__(master, style='Bg.TFrame')
-        self.command, self._mode, self.frac, self.label, self.sub = command, 'ready', 0.0, 'Build IPA', ''
-        self.button = ttk.Button(self, text=self.label, command=self._invoke, style='Primary.TButton', cursor='hand2', takefocus=True)
-        _bind_activate(self.button)
+        super().__init__(master, height=self.H, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1)
+        self.command, self.hover, self.focused, self.state, self.frac, self.label, self.sub = command, False, False, 'ready', 0.0, 'Build IPA', ''
+        self.bind('<Enter>', lambda e: self._h(True)); self.bind('<Leave>', lambda e: self._h(False))
+        self.bind('<FocusIn>', lambda e: self._f(True)); self.bind('<FocusOut>', lambda e: self._f(False))
+        self.bind('<ButtonRelease-1>', lambda e: self.state in ('ready', 'done') and self.command()); self.bind('<Configure>', lambda e: self.draw())
 
-        self.progress_frame = ttk.Frame(self, style='Field.TFrame', padding=(16, 10))
-        hdr = ttk.Frame(self.progress_frame, style='Field.TFrame')
-        hdr.pack(fill='x', pady=(0, 6))
-        self.progress_lbl = ttk.Label(hdr, text='', style='Progress.TLabel', anchor='w')
-        self.progress_lbl.pack(side='left', fill='x', expand=True)
-        self.pct_lbl = ttk.Label(hdr, text='0%', style='ProgressPct.TLabel', anchor='e')
-        self.pct_lbl.pack(side='right')
-        self.progress = ttk.Progressbar(self.progress_frame, orient='horizontal', mode='determinate',
-                                        maximum=100.0, value=0.0, style='Pink.Horizontal.TProgressbar')
-        self.progress.pack(fill='x')
-        self.set('ready', 'Build IPA')
-
-    def _invoke(self):
-        if self._mode in ('ready', 'done'):
-            self.command()
+    def _h(self, v): self.hover = v; self.draw()
+    def _f(self, v): self.focused = v; self.draw()
 
     def set(self, state, label=None, frac=None, sub=None):
         self._mode = state
@@ -330,14 +309,35 @@ class BuildButton(ttk.Frame):
             if not self.progress_frame.winfo_ismapped():
                 self.progress_frame.pack(fill='x')
             return
-        self.progress_frame.pack_forget()
-        self.button.configure(text=self.label, cursor='hand2' if state in ('ready', 'done') else 'arrow')
-        if state == 'disabled':
-            self.button.state(['disabled'])
+        self.create_oval(0, y0, h, y1, fill=left_col, outline='')
+        self.create_oval(upto - h, y0, upto, y1, fill=right_col, outline='')
+        x_start, x_end = r, upto - r
+        if x_end > x_start:
+            bands = min(24, max(1, int((x_end - x_start) // 16)))
+            step = (x_end - x_start) / bands
+            for i in range(bands):
+                bx1 = x_start + i * step
+                bx2 = x_start + (i + 1) * step + 1
+                col = mix(grad[0], grad[1], (bx1 + bx2) / (2.0 * max(1.0, w)))
+                self.create_rectangle(bx1, y0, min(bx2, x_end + 1), y1, fill=col, outline='')
+
+    def draw(self):
+        self.delete('all'); w = self.winfo_width()
+        if w < 10: return
+        h = self.H - 6
+        if self.state == 'disabled':
+            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
+            self.create_text(w // 2, self.H // 2, text=self.label, fill=FAINT, font=(FONT, 11, 'bold'))
+        elif self.state == 'running':
+            rounded(self, 0, 3, w - 1, 3 + h, h // 2, fill=FIELD, outline=BORDER)
+            if self.frac > 0: self._pill(w, max(h, w * self.frac), GRAD)
+            self.create_text(24, self.H // 2, text=self.label, anchor='w', fill='#ffffff', font=(FONT, 10, 'bold'))
+            self.create_text(w - 24, self.H // 2, text=f'{int(self.frac * 100)}%', anchor='e', fill='#ffffff', font=(FONT_D, 12, 'bold'))
         else:
-            self.button.state(['!disabled'])
-        if not self.button.winfo_ismapped():
-            self.button.pack(fill='x')
+            self._pill(w, w, GRAD_HI if self.hover else GRAD)
+            self.create_text(w // 2, self.H // 2, text=self.label, fill='#ffffff', font=(FONT_D, 13, 'bold'))
+        if self.focused:
+            rounded(self, 2, 2, w - 2, self.H - 2, (self.H - 4) // 2, fill='', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
 
 
 class App(tk.Tk):
@@ -349,7 +349,7 @@ class App(tk.Tk):
         self.geometry(f'{w0}x{h0}'); self.minsize(640, 480)
         self.s = load_settings()
         self.library = library.Library(STATE / 'library.json')
-        self.running_queue = self.queued_job = self.maintenance = False
+        self.running_queue = self.queued_job = self.maintenance = self.staging = self.cancelled = False
         self.current = self.browser = None
         self.stages = []
         self.files = [f for f in self.s.get('files', []) if Path(f).exists()]
@@ -386,85 +386,9 @@ class App(tk.Tk):
         st.configure('Progress.TLabel', background=FIELD, foreground='#ffffff', font=(FONT, 10, 'bold'))
         st.configure('ProgressPct.TLabel', background=FIELD, foreground='#ffffff', font=(FONT_D, 11, 'bold'))
         st.configure('Dark.Vertical.TScrollbar', background=FIELD_HI, troughcolor=BG, bordercolor=BG, arrowcolor=FAINT, lightcolor=FIELD_HI, darkcolor=FIELD_HI, gripcount=0)
-        st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=PINK)
-        st.map('Dark.TCombobox',
-               fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)],
-               selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
-               bordercolor=[('focus', PINK), ('!focus', BORDER)])
-
-        st.configure('Link.TButton', foreground=PINK, background=CARD, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
-                     font=(FONT, 9, 'bold'), relief='flat', borderwidth=1, padding=(4, 2), focuscolor=PINK, focusthickness=2)
-        st.map('Link.TButton',
-               foreground=[('active', PINK_HI), ('pressed', PINK_HI), ('focus', PINK_HI)],
-               bordercolor=[('focus', PINK)])
-
-        st.configure('Ghost.TButton', background=FIELD, foreground=TEXT, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
-                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(14, 6), focuscolor=PINK, focusthickness=2)
-        st.map('Ghost.TButton',
-               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
-               foreground=[('active', TEXT), ('disabled', FAINT)],
-               bordercolor=[('focus', PINK), ('active', PINK), ('!focus', BORDER)])
-
-        st.configure('Primary.TButton', background=PINK, foreground='#ffffff', bordercolor=PINK, lightcolor=PINK, darkcolor=PINK_LO,
-                     font=(FONT_D, 13, 'bold'), relief='solid', borderwidth=2, padding=(16, 13), focuscolor='#ffffff', focusthickness=2)
-        st.map('Primary.TButton',
-               background=[('disabled', FIELD), ('pressed', PINK_LO), ('active', PINK_HI)],
-               foreground=[('disabled', FAINT), ('!disabled', '#ffffff')],
-               bordercolor=[('focus', '#ffffff'), ('disabled', BORDER), ('active', PINK_HI), ('!focus', PINK)])
-
-        st.configure('DialogPrimary.TButton', background=PINK_LO, foreground=TEXT, bordercolor=PINK_LO, lightcolor=PINK_LO, darkcolor=PINK_LO,
-                     font=(FONT, 10, 'bold'), relief='solid', borderwidth=1, padding=(14, 6), focuscolor='#ffffff', focusthickness=2)
-        st.map('DialogPrimary.TButton',
-               background=[('active', PINK), ('pressed', PINK)],
-               bordercolor=[('focus', '#ffffff'), ('active', PINK), ('!focus', PINK_LO)])
-
-        st.configure('Pill.TButton', background=CARD, foreground=MUTED, bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD,
-                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(12, 5), focuscolor=PINK, focusthickness=2)
-        st.map('Pill.TButton',
-               background=[('active', FIELD), ('pressed', FIELD)],
-               bordercolor=[('focus', PINK), ('active', PINK), ('!focus', BORDER)])
-        st.configure('Ok.Pill.TButton', foreground=OK)
-        st.configure('Bad.Pill.TButton', foreground=BAD)
-
-        st.configure('Drop.TButton', background='#16161c', foreground=TEXT, bordercolor='#3a3a48', lightcolor='#16161c', darkcolor='#16161c',
-                     font=(FONT, 10, 'bold'), relief='solid', borderwidth=2, padding=(18, 22), anchor='center', justify='center',
-                     focuscolor=PINK, focusthickness=2)
-        st.map('Drop.TButton',
-               background=[('active', FIELD), ('pressed', FIELD_HI)],
-               bordercolor=[('focus', PINK), ('active', PINK), ('!focus', '#3a3a48')])
-
-        st.configure('Remove.TButton', background=FIELD, foreground=MUTED, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
-                     font=(FONT, 9, 'bold'), relief='solid', borderwidth=1, padding=(8, 2), focuscolor=PINK, focusthickness=2)
-        st.map('Remove.TButton',
-               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
-               foreground=[('active', BAD), ('focus', BAD), ('!focus', MUTED)],
-               bordercolor=[('focus', PINK), ('active', BAD), ('!focus', BORDER)])
-
-        choice_layout = [('Radiobutton.border', {'sticky': 'nswe', 'border': '1', 'children': [
-            ('Radiobutton.padding', {'sticky': 'nswe', 'children': [
-                ('Radiobutton.indicator', {'side': 'left', 'sticky': 'n'}),
-                ('Radiobutton.focus', {'side': 'left', 'sticky': 'nswe', 'children': [
-                    ('Radiobutton.label', {'sticky': 'nswe'})]})]})]})]
-        st.layout('Choice.TRadiobutton', choice_layout)
-        st.configure('Choice.TRadiobutton', background=FIELD, foreground=TEXT, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
-                     indicatorcolor=FIELD_HI, font=(FONT, 9), relief='solid', borderwidth=2, padding=(12, 10),
-                     wraplength=290, justify='left', anchor='nw', focuscolor=PINK, focusthickness=2)
-        st.map('Choice.TRadiobutton',
-               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
-               indicatorcolor=[('selected', PINK), ('active', PINK_HI)],
-               bordercolor=[('focus', PINK), ('selected', PINK), ('active', PINK_HI), ('!focus', BORDER)])
-        st.layout('Selected.Choice.TRadiobutton', choice_layout)
-        st.configure('Selected.Choice.TRadiobutton', background=FIELD, foreground=TEXT, bordercolor=PINK, lightcolor=FIELD, darkcolor=FIELD,
-                     indicatorcolor=PINK, font=(FONT, 9), relief='solid', borderwidth=2, padding=(12, 10),
-                     wraplength=290, justify='left', anchor='nw', focuscolor='#ffffff', focusthickness=2)
-        st.map('Selected.Choice.TRadiobutton',
-               background=[('active', FIELD_HI), ('pressed', FIELD_HI)],
-               indicatorcolor=[('selected', PINK), ('active', PINK_HI)],
-               bordercolor=[('focus', '#ffffff'), ('!focus', PINK)])
-
-        st.configure('Pink.Horizontal.TProgressbar', troughcolor=CARD, background=PINK, bordercolor=BORDER,
-                     lightcolor=PINK_HI, darkcolor=PINK_LO, thickness=14)
-
+        st.configure('Dark.TCombobox', fieldbackground=FIELD, background=FIELD_HI, foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, focuscolor=FOCUS_COLOR)
+        st.map('Dark.TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', TEXT)], selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', TEXT)],
+               bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         self.option_add('*TCombobox*Listbox.background', FIELD)
         self.option_add('*TCombobox*Listbox.foreground', TEXT)
         self.option_add('*TCombobox*Listbox.selectBackground', PINK_LO)
@@ -473,7 +397,7 @@ class App(tk.Tk):
     # ---- layout ----
     def _build(self):
         outer = tk.Frame(self, bg=BG); outer.pack(fill='both', expand=True)
-        self._canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+        self._canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0, takefocus=0)
         self._sb = ttk.Scrollbar(outer, orient='vertical', command=self._canvas.yview, style='Dark.Vertical.TScrollbar')
         self._canvas.configure(yscrollcommand=self._sb.set)
         self._sb.pack(side='right', fill='y')
@@ -515,15 +439,17 @@ class App(tk.Tk):
         self.bind_all('<FocusIn>', lambda e: self._scroll_into_view(e.widget))
 
         hdr = tk.Frame(wrap, bg=BG); hdr.pack(fill='x', pady=(0, 18))
-        logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0); logo.pack(side='left')
+        logo = tk.Canvas(hdr, width=46, height=46, bg=BG, highlightthickness=0, takefocus=0); logo.pack(side='left')
         rounded(logo, 1, 1, 45, 45, 12, fill=PINK_DEEP, outline=PINK, width=1)   # a flat monogram tile
         logo.create_text(23, 23, text='NX', fill=PINK, font=(FONT_D, 15, 'bold'))
         tt = tk.Frame(hdr, bg=BG); tt.pack(side='left', padx=14)
         tk.Label(tt, text='NXNative', bg=BG, fg=TEXT, font=(FONT_D, 20, 'bold')).pack(anchor='w')
         tk.Label(tt, text='Native iPhone & iPad builds, made on Windows', bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w')
-        self.pill = ttk.Button(hdr, text='● Checking tools…', command=self._open_doctor, style='Pill.TButton', cursor='hand2', takefocus=True)
-        _bind_activate(self.pill)
-        self.pill.pack(side='right')
+        self.pill = tk.Canvas(hdr, width=184, height=30, bg=BG, highlightthickness=0, cursor='hand2', takefocus=1); self.pill.pack(side='right')
+        self._pill_focused, self._pill_state = False, ('Checking tools…', FAINT)
+        self.pill.bind('<Button-1>', lambda e: self._open_doctor())
+        self.pill.bind('<FocusIn>', lambda e: self._set_pill_focus(True))
+        self.pill.bind('<FocusOut>', lambda e: self._set_pill_focus(False))
         self._pill('Checking tools…', FAINT)
         nav = tk.Frame(wrap, bg=BG)
         nav.pack(fill='x', pady=(0, 10))
@@ -541,17 +467,17 @@ class App(tk.Tk):
         self.c1 = Surface(wrap); self.c1.pack(fill='x', pady=(0, 12))
         b = self.c1.body
         top = tk.Frame(b, bg=CARD); top.pack(fill='x')
-        self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
-        self.more = tk.Frame(top, bg=CARD); self.more.pack(side='right')
-        Link(self.more, 'Add files', self._add_files).pack(side='left', padx=(0, 14))
+        more_slot = tk.Frame(top, bg=CARD); more_slot.pack(side='right')
+        self.more = tk.Frame(more_slot, bg=CARD); self.more.pack(side='right')
+        Link(self.more, 'Add files', self._add_files).pack(side='left', padx=(0, 4))
         Link(self.more, 'Choose folder', self._add_folder).pack(side='left')
+        self._step(top, '1', 'Game files', 'Base game, plus its update and DLC if you have them')
         self.files_box = tk.Frame(b, bg=CARD); self.files_box.pack(fill='x', pady=(14, 0))
-        self.drop = ttk.Button(
-            self.files_box,
-            text='+\nDrop or click to choose your NSP / XCI / NUP files\nNSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too',
-            command=self._add_files, style='Drop.TButton', cursor='hand2', takefocus=True,
-        )
-        _bind_activate(self.drop)
+        self.drop = tk.Canvas(self.files_box, height=118, bg=CARD, highlightthickness=0, cursor='hand2', takefocus=1)
+        self._drop_hover = self._drop_focused = False
+        self.drop.bind('<Configure>', lambda e: self._draw_drop()); self.drop.bind('<Button-1>', lambda e: self._add_files())
+        self.drop.bind('<Enter>', lambda e: self._draw_drop(True)); self.drop.bind('<Leave>', lambda e: self._draw_drop(False))
+        self.drop.bind('<FocusIn>', lambda e: self._set_drop_focus(True)); self.drop.bind('<FocusOut>', lambda e: self._set_drop_focus(False))
         self.rows = tk.Frame(self.files_box, bg=CARD)
         actions = tk.Frame(b, bg=CARD)
         actions.pack(fill='x', pady=(10, 0))
@@ -626,7 +552,7 @@ class App(tk.Tk):
         # details (the log)
         self.det = tk.Frame(wrap, bg=BG)
         self.log = tk.Text(self.det, height=12, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
-                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, highlightcolor=PINK, bd=0)
+                           insertbackground=PINK, selectbackground=PINK_LO, padx=12, pady=10, bd=0, **focus_style(BORDER))
         sb = ttk.Scrollbar(self.det, command=self.log.yview, style='Dark.Vertical.TScrollbar'); self.log.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); self.log.pack(fill='both', expand=True)
         for tag, col in (('red', BAD), ('ok', OK), ('dim', FAINT), ('pink', PINK_HI)): self.log.tag_configure(tag, foreground=col)
@@ -640,17 +566,46 @@ class App(tk.Tk):
 
     def _step(self, parent, n, title, sub):
         tk.Label(parent, text=f'{int(n):02d}', bg=CARD, fg=PINK, font=(MONO, 10, 'bold')).pack(side='left', anchor='n', pady=(2, 0))
-        t = tk.Frame(parent, bg=CARD); t.pack(side='left', padx=(10, 12))
+        t = tk.Frame(parent, bg=CARD); t.pack(side='left', padx=(10, 12), fill='x', expand=True)
         tk.Label(t, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, 'bold'), anchor='w').pack(fill='x')
-        tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w').pack(fill='x')
+        sub_lbl = tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9), anchor='w', justify='left'); sub_lbl.pack(fill='x')
+        t.bind('<Configure>', lambda e, s=sub_lbl: s.configure(wraplength=max(160, e.width)))
+
+    def _set_pill_focus(self, focused):
+        self._pill_focused = focused
+        self._pill(*self._pill_state)
 
     def _pill(self, text, color):
-        style = 'Ok.Pill.TButton' if color == OK else 'Bad.Pill.TButton' if color == BAD else 'Pill.TButton'
-        self.pill.configure(text=f'● {text}', style=style)
+        self._pill_state = (text, color)
+        c = self.pill; c.delete('all'); w = int(c['width'])
+        if self._pill_focused:
+            rounded(c, 2, 2, w - 2, 28, 13, fill=CARD, outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+        else:
+            rounded(c, 1, 1, w - 1, 29, 14, fill=CARD, outline=BORDER)
+        c.create_oval(14, 11, 22, 19, fill=color, outline='')
+        c.create_text(30, 15, text=text, anchor='w', fill=TEXT if color != FAINT else MUTED, font=(FONT, 9))
+
+    def _set_drop_focus(self, focused):
+        self._drop_focused = focused
+        self._draw_drop()
+
+    def _draw_drop(self, hover=None):
+        if hover is not None: self._drop_hover = hover
+        hover = self._drop_hover
+        c = self.drop; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
+        if w < 10 or h < 10: return
+        if self._drop_focused:
+            rounded(c, 2, 2, w - 2, h - 2, 14, fill=FIELD if hover else '#16161c', outline=FOCUS_COLOR, width=FOCUS_THICKNESS)
+        else:
+            rounded(c, 1, 1, w - 1, h - 1, 14, fill=FIELD if hover else '#16161c', outline=PINK if hover else '#3a3a48', dash=(6, 4), width=1)
+        c.create_oval(w // 2 - 17, 22, w // 2 + 17, 56, fill=PINK_DEEP, outline='')
+        c.create_text(w // 2, 38, text='+', fill=PINK, font=(FONT_D, 18, 'bold'))
+        c.create_text(w // 2, 76, text='Drop or click to choose your NSP / XCI / NUP files', fill=TEXT, font=(FONT, 10, 'bold'))
+        c.create_text(w // 2, 96, text='NSZ, XCZ, Switch 2 NUP, prod.keys, or folders work too', fill=FAINT, font=(FONT, 9))
 
     def _entry(self, parent, var, placeholder=''):
         e = tk.Entry(parent, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=PINK, relief='flat',
-                     highlightthickness=1, highlightbackground=BORDER, highlightcolor=PINK, font=(FONT, 9))
+                     font=(FONT, 9), **focus_style(BORDER))
         return e
 
     def _build_advanced(self, parent):
@@ -688,28 +643,27 @@ class App(tk.Tk):
         features = tk.Frame(parent, bg=CARD); features.pack(fill='x', pady=4)
         for label, var in (('Apply mods', self.mods_enabled_var), ('Enable achievements', self.achievements_var)):
             tk.Checkbutton(features, text=label, variable=var, bg=CARD, fg=TEXT, selectcolor=FIELD,
-                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9),
-                           highlightthickness=2, highlightbackground=CARD, highlightcolor=PINK,
+                           activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), **focus_style(CARD),
                            command=self._update_mods_summary).pack(side='left', padx=(0, 18))
         Link(features, 'View catalog', self._catalog).pack(side='right')
 
         checks = tk.Frame(parent, bg=CARD); checks.pack(fill='x', pady=(2, 0))
         tk.Checkbutton(checks, text='Show FPS counter in game', variable=self.show_fps_var, bg=CARD, fg=TEXT,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9),
-                       highlightthickness=2, highlightbackground=CARD, highlightcolor=PINK, bd=0).pack(side='left', padx=(0, 18))
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left', padx=(0, 18))
         tk.Checkbutton(checks, text='Clear shared compile cache (--clean-obj)', variable=self.clean_obj_var, bg=CARD, fg=MUTED,
-                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9),
-                       highlightthickness=2, highlightbackground=CARD, highlightcolor=PINK, bd=0).pack(side='left')
+                       selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9), bd=0, **focus_style(CARD)).pack(side='left')
 
     def _toggle_adv(self):
         self.adv_open = not self.adv_open
         if self.adv_open:
             self.adv.pack(fill='x')
-            self.adv_link.configure(text='Advanced options ▾', fg=PINK)
+            self.adv_link.base = PINK
+            self.adv_link.configure(text='Advanced options ▾', fg=PINK_HI if self.adv_link._focused else PINK)
             self._update_mods_summary()
         else:
             self.adv.pack_forget()
-            self.adv_link.configure(text='Advanced options ▸', fg=MUTED)
+            self.adv_link.base = MUTED
+            self.adv_link.configure(text='Advanced options ▸', fg=PINK_HI if self.adv_link._focused else MUTED)
         self.after_idle(self._fit_all)
 
     def _active_mods_dir(self):
@@ -741,17 +695,17 @@ class App(tk.Tk):
             self.mods_lbl.configure(text=f'Mods folder: {md}', fg=MUTED)
 
     def _pick_icon(self):
-        if self.proc: return
+        if self.proc or self.staging: return
         f = filedialog.askopenfilename(title='Choose app icon', initialdir=self._initial(), filetypes=[('Images', '*.png *.jpg *.jpeg'), ('All files', '*.*')])
         if f: self.icon_var.set(str(Path(f)))
 
     def _pick_mods(self):
-        if self.proc: return
+        if self.proc or self.staging: return
         d = filedialog.askdirectory(title='Choose mods folder', initialdir=self._initial())
         if d: self.mods_var.set(str(Path(d))); self._update_mods_summary()
 
     def _on_drop(self, paths):
-        if self.proc: return
+        if self.proc or self.staging: return
         added = False
         for raw in paths:
             p = Path(raw)
@@ -791,9 +745,11 @@ class App(tk.Tk):
                 Badge(rb, kind, bg=FIELD, size=32).pack(side='left')
                 name = p.name if len(p.name) < 62 else p.name[:58] + '…'
                 tk.Label(rb, text=name, bg=FIELD, fg=TEXT, font=(FONT, 10), anchor='w').pack(side='left', padx=12, fill='x', expand=True)
-                x = ttk.Button(rb, text='Remove', command=lambda i=i: self._remove(i), style='Remove.TButton', cursor='hand2', takefocus=True)
-                _bind_activate(x)
-                x.pack(side='right', padx=(10, 4))
+                x = tk.Label(rb, text='✕', bg=FIELD, fg=FAINT, font=(FONT, 10), cursor='hand2',
+                             padx=8, pady=4, takefocus=1, **focus_style(FIELD)); x.pack(side='right', padx=(10, 4))
+                x.bind('<Button-1>', lambda e, i=i: self._remove(i))
+                x.bind('<Enter>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<Leave>', lambda e, x=x: x.configure(fg=FAINT))
+                x.bind('<FocusIn>', lambda e, x=x: x.configure(fg=BAD)); x.bind('<FocusOut>', lambda e, x=x: x.configure(fg=FAINT))
                 tk.Label(rb, text=human(p.stat().st_size) if p.exists() else 'missing', bg=FIELD, fg=MUTED, font=(FONT, 9)).pack(side='right')
         for wdg in self.key_row.winfo_children(): wdg.destroy()
         r = Surface(self.key_row, pad=10, radius=12, fill=FIELD, outline=BORDER, bg=CARD); r.pack(fill='x')
@@ -810,7 +766,7 @@ class App(tk.Tk):
         what = 'The IPA and its data folder are' if self.split else 'The IPA is'
         if self.out: self.out_lbl.configure(text=f'Saves to  {self.out}'); self.out_reset.pack(side='left')
         else: self.out_lbl.configure(text=f'{what} saved next to your game files'); self.out_reset.pack_forget()
-        if not self.proc:
+        if not self.proc and not self.staging:
             is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
             if self.files and (self.keys or is_nup): self.btn.set('ready', 'Build IPA')
             else: self.btn.set('disabled', 'Add game files and prod.keys to start')
@@ -821,7 +777,7 @@ class App(tk.Tk):
     def _initial(self): return self.s.get('dir') or str(Path.home())
 
     def _add_files(self):
-        if self.proc: return
+        if self.proc or self.staging: return
         fs = filedialog.askopenfilenames(title='Choose game files', initialdir=self._initial(), filetypes=[('Switch / Switch 2 games', '*.nsp *.xci *.nsz *.xcz *.nup'), ('All files', '*.*')])
         if fs:
             self.s['dir'] = str(Path(fs[0]).parent)
@@ -830,7 +786,7 @@ class App(tk.Tk):
             self._after_pick()
 
     def _add_folder(self):
-        if self.proc: return
+        if self.proc or self.staging: return
         d = filedialog.askdirectory(title='Choose the game folder', initialdir=self._initial())
         if not d: return
         self.s['dir'] = d
@@ -853,13 +809,13 @@ class App(tk.Tk):
         self.result.pack_forget(); self.cap_card.pack_forget(); self._refresh()
 
     def _remove(self, i):
-        if self.proc: return
+        if self.proc or self.staging: return
         del self.files[i]
         if not self.files: self._apply_options({})
         self._after_pick()
 
     def _pick_keys(self):
-        if self.proc: return
+        if self.proc or self.staging: return
         f = filedialog.askopenfilename(title='Choose prod.keys', initialdir=str(Path(self.keys).parent) if self.keys else self._initial(), filetypes=[('Keys', '*.keys'), ('All files', '*.*')])
         if f: self.keys = str(Path(f)); self._refresh()
 
@@ -870,11 +826,11 @@ class App(tk.Tk):
     def _reset_out(self): self.out = ''; self._refresh()
 
     def _set_split(self, v):
-        if self.proc: return
+        if self.proc or self.staging: return
         self.split = v; self.s['split'] = v; save_settings(self.s); self._refresh()
 
     def _set_iml(self, v):
-        if self.proc: return
+        if self.proc or self.staging: return
         self.iml = v; self.s['iml'] = v; save_settings(self.s); self._refresh()
 
     def _sync_scroll(self):
@@ -938,7 +894,7 @@ class App(tk.Tk):
         self.clean_obj_var.set(False)
 
     def _load_game(self, game):
-        if self.proc: return
+        if self.proc or self.staging: return
         self.files = game['files'].copy()
         self._apply_options(game['options'])
         if self.files and not self.keys:
@@ -949,11 +905,11 @@ class App(tk.Tk):
         self._refresh()
 
     def _new_game(self):
-        if not self.proc and not self.running_queue:
+        if not self.proc and not self.staging and not self.running_queue:
             self._load_game(dict(files=[], options={}))
 
     def _remember(self, enqueue=False):
-        if self.proc: return
+        if self.proc or self.staging: return
         self._save_prefs()
         try:
             game = self.library.remember(library.selection(self.files, self.s))
@@ -968,7 +924,7 @@ class App(tk.Tk):
         if self.browser and self.browser.winfo_exists(): self.browser.redraw()
 
     def _next(self):
-        if self.proc or not self.running_queue: return
+        if self.proc or self.staging or not self.running_queue: return
         if not self.library.queue:
             self.running_queue = False
             self.live.configure(text='Queue finished. Open History for results.')
@@ -1000,8 +956,11 @@ class App(tk.Tk):
         dark_title_bar(win)
         head = tk.Frame(win, bg=BG); head.pack(fill='x', padx=20, pady=18)
         for label in ('Library', 'Queue', 'History'):
-            Link(head, label, lambda page=label: self._browse(page), bg=BG, size=12,
-                 color=PINK_HI if label == tab else MUTED).pack(side='left', padx=(0, 20))
+            active = label == tab
+            tf = tk.Frame(head, bg=BG); tf.pack(side='left', padx=(0, 20))
+            Link(tf, label, lambda page=label: self._browse(page), bg=BG, size=12,
+                 color=PINK_HI if active else MUTED, weight='bold' if active else 'normal').pack(side='top')
+            tk.Frame(tf, height=2, bg=PINK_HI if active else BG).pack(side='top', fill='x', pady=(2, 0))
         query = tk.StringVar(win)
         if tab != 'Queue':
             self._entry(head, query).pack(side='right', ipady=5)
@@ -1012,8 +971,9 @@ class App(tk.Tk):
         right.pack(side='right', fill='y', padx=(14, 0)); right.pack_propagate(False)
         sty = ttk.Style(self)
         sty.configure('Games.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, rowheight=39,
-                      font=(FONT, 10), borderwidth=0, relief='flat')
-        sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)])
+                      font=(FONT, 10), borderwidth=FOCUS_THICKNESS, bordercolor=BG, lightcolor=BG, darkcolor=BG, relief='flat')
+        sty.map('Games.Treeview', background=[('selected', PINK_DEEP)], foreground=[('selected', PINK_HI)],
+                bordercolor=[('focus', FOCUS_COLOR)], lightcolor=[('focus', FOCUS_COLOR)], darkcolor=[('focus', FOCUS_COLOR)])
         sty.configure('Games.Treeview.Heading', background=FIELD, foreground=MUTED, relief='flat', font=(FONT, 9))
         columns = ('Game', 'Version', 'Status', 'Duration' if tab != 'History' else 'Built')
         table = ttk.Treeview(body, columns=columns, show='headings', style='Games.Treeview',
@@ -1089,7 +1049,7 @@ class App(tk.Tk):
             details()
 
         def open_game(*_):
-            if self.proc or self.running_queue or len(selected()) != 1: return
+            if self.proc or self.staging or self.running_queue or len(selected()) != 1: return
             self._load_game(selected()[0]); win.destroy()
             self._canvas.yview_moveto(0)
 
@@ -1116,7 +1076,7 @@ class App(tk.Tk):
             if self.running_queue:
                 self.running_queue = False
                 self._browse('Queue')
-            elif lib.queue and not self.proc and not self.maintenance:
+            elif lib.queue and not self.proc and not self.staging and not self.maintenance:
                 win.destroy(); self.running_queue = True; self._next()
 
         def reveal():
@@ -1132,10 +1092,10 @@ class App(tk.Tk):
             else: messagebox.showinfo('Logs', 'No stage logs are available for this build.', parent=win)
 
         def action(label, command, primary=False):
-            btn = ttk.Button(footer, text=label, command=command,
-                             style='DialogPrimary.TButton' if primary else 'Ghost.TButton', cursor='hand2', takefocus=True)
-            _bind_activate(btn)
-            btn.pack(side='left', padx=(0, 10))
+            tk.Button(footer, text=label, command=command, bg=PINK_LO if primary else FIELD,
+                      activebackground=PINK if primary else FIELD_HI, activeforeground=TEXT, fg=TEXT,
+                      font=(FONT, 10, 'bold'), relief='flat', borderwidth=0, padx=15, pady=7, cursor='hand2',
+                      **focus_style(BG)).pack(side='left', padx=(0, 10))
         if tab == 'Queue':
             action('Pause after current' if self.running_queue else 'Run queue', run, True)
             action('Remove from queue', remove)
@@ -1164,34 +1124,79 @@ class App(tk.Tk):
                  bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor='w', padx=18, pady=6)
         choices = tk.Listbox(win, selectmode='extended', exportselection=False, bg=CARD, fg=TEXT,
                              selectbackground=PINK_DEEP, selectforeground=PINK_HI, font=(FONT, 11),
-                             relief='flat', highlightthickness=2, highlightbackground=BORDER, highlightcolor=PINK)
+                             relief='flat', **focus_style(BORDER))
         choices.pack(fill='both', expand=True, padx=18, pady=10)
         info = tk.Label(win, bg=BG, fg=MUTED, font=(FONT, 10)); info.pack(anchor='w', padx=18)
         groups = []
-        def selected(): return [p for i in choices.curselection() for p in groups[i]]
-        def sizes(paths): return sum(p.stat().st_size for p in paths if p.is_file()) / 2**20
+        busy = False
+        def selected_indices(): return [i for i in choices.curselection() if i < len(groups)]
+        def selected(): return [p for i in selected_indices() for p in groups[i][0]]
+        def selected_mb(): return sum(groups[i][1] for i in selected_indices())
+        def group_size_mb(paths):
+            total = 0
+            for p in paths:
+                try: total += p.stat().st_size
+                except OSError: pass
+            return total / 2**20
         def display(*_):
-            info.configure(text=f'{sum(map(sizes, groups)):,.1f} MB total    ·    {sizes(selected()):,.1f} MB selected')
+            if busy: return
+            total_mb = sum(size_mb for _, size_mb in groups)
+            info.configure(text=f'{total_mb:,.1f} MB total    ·    {selected_mb():,.1f} MB selected')
         def populate():
+            nonlocal busy
+            if busy: return
+            busy = True
             choices.delete(0, 'end'); groups.clear()
-            for title, files in library.cache_groups(self.library.games.values()):
-                if files:
-                    groups.append(files)
-                    choices.insert('end', f'  {title}    ·    {sizes(files):,.1f} MB')
-            display()
+            info.configure(text='Scanning build cache…')
+            games = list(self.library.games.values())
+            def scan():
+                found, err = [], None
+                try:
+                    for title, files in library.cache_groups(games):
+                        if files:
+                            found.append((title, files, group_size_mb(files)))
+                except OSError as exc:
+                    err = exc
+                def apply():
+                    nonlocal busy
+                    if not win.winfo_exists(): return
+                    busy = False
+                    choices.delete(0, 'end'); groups.clear()
+                    for title, files, size_mb in found:
+                        groups.append((files, size_mb))
+                        choices.insert('end', f'  {title}    ·    {size_mb:,.1f} MB')
+                    display()
+                    if err is not None:
+                        messagebox.showerror('Cache', str(err), parent=win)
+                self.q.put(('cache', (win, apply)))
+            threading.Thread(target=scan, daemon=True).start()
         def clear():
+            nonlocal busy
+            if busy: return
             files = selected()
-            if self.proc or self.maintenance or self.running_queue:
+            if self.proc or self.staging or self.maintenance or self.running_queue:
                 messagebox.showinfo('Busy', 'Wait until the current task finishes.', parent=win); return
-            if files and messagebox.askyesno('Clear cache', f'Remove {sizes(files):,.1f} MB of compiler files? Future builds may take longer.', parent=win):
-                try: library.clear_cache(self.library.games.values(), files)
-                except OSError as exc: messagebox.showerror('Cache', str(exc), parent=win)
-                populate()
+            if files and messagebox.askyesno('Clear cache', f'Remove {selected_mb():,.1f} MB of compiler files? Future builds may take longer.', parent=win):
+                busy = True
+                info.configure(text='Clearing selected cache files…')
+                games = list(self.library.games.values())
+                def remove():
+                    err = None
+                    try: library.clear_cache(games, files)
+                    except OSError as exc: err = exc
+                    def done():
+                        nonlocal busy
+                        if not win.winfo_exists(): return
+                        busy = False
+                        if err is not None: messagebox.showerror('Cache', str(err), parent=win)
+                        populate()
+                    self.q.put(('cache', (win, done)))
+                threading.Thread(target=remove, daemon=True).start()
         choices.bind('<<ListboxSelect>>', display)
         Ghost(win, 'Clear selected', clear, bg=BG).pack(anchor='e', padx=18, pady=12)
         self._bind_dialog_close(win, trigger)
         populate()
-        choices.focus_set()
+        return win
 
     def _catalog(self):
         if not self.files: return
@@ -1238,7 +1243,7 @@ class App(tk.Tk):
         elif not url: messagebox.showinfo('Windows updates', msg)
 
     def _setup(self):
-        if self.proc or self.maintenance or self.running_queue: return
+        if self.proc or self.staging or self.maintenance or self.running_queue: return
         if not messagebox.askyesno('Set up Windows tools',
                 'Install missing Python packages, .NET 10, LLVM, Vulkan SDK, Zstandard and the local ARM32 compiler?\n\n'
                 'WinGet package and source agreements will be accepted. Apple downloads are separate.',
@@ -1246,7 +1251,7 @@ class App(tk.Tk):
         self._maintenance([console_python(), '-u', str(REPO / 'scripts/setup_windows.py'), '--apply', '--arm32'])
 
     def _maintenance(self, cmd):
-        if self.proc or self.maintenance or self.running_queue: return
+        if self.proc or self.staging or self.maintenance or self.running_queue: return
         self.maintenance = True
         self._pill('Setting up tools…', MUTED)
         if self._doctor_win and self._doctor_win.winfo_exists(): self._doctor_win.destroy()
@@ -1297,14 +1302,13 @@ class App(tk.Tk):
             save_settings(self.s)
         tk.Checkbutton(win, text='Check the Windows fork for updates at startup', variable=automatic, command=toggle,
                        bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
-                       highlightthickness=2, highlightbackground=BG, highlightcolor=PINK,
-                       font=(FONT, 10)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
+                       font=(FONT, 10), **focus_style(BG)).pack(side='bottom', anchor='w', padx=18, pady=(0, 12))
         Ghost(btns, 'Extract Xcode.xip…', self._extract_xip, bg=BG, height=30).pack(side='left', padx=(0, 8))
         Ghost(btns, 'Re-check', self._recheck_doctor, bg=BG, height=30).pack(side='left')
 
         box_f = tk.Frame(win, bg=BG); box_f.pack(fill='both', expand=True, padx=18, pady=(0, 16))
         txt = tk.Text(box_f, wrap='word', font=(MONO, 9), state='disabled', relief='flat', bg='#0d0d11', fg='#cfccd8',
-                      padx=12, pady=10, highlightthickness=1, highlightbackground=BORDER, highlightcolor=PINK, bd=0)
+                      padx=12, pady=10, bd=0, **focus_style(BORDER))
         sb = ttk.Scrollbar(box_f, command=txt.yview, style='Dark.Vertical.TScrollbar'); txt.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y'); txt.pack(fill='both', expand=True)
         for tag, col in (('ok', OK), ('bad', BAD), ('opt', MUTED), ('dim', FAINT), ('head', TEXT)):
@@ -1334,7 +1338,7 @@ class App(tk.Tk):
         t.configure(state='disabled')
 
     def _extract_xip(self):
-        if self.proc:
+        if self.proc or self.staging:
             messagebox.showinfo('Busy', 'Wait for the current task to finish before extracting Xcode.xip.')
             return
         xip = filedialog.askopenfilename(title='Choose Xcode_*.xip', initialdir=self._initial(), filetypes=[('Xcode XIP archive', '*.xip'), ('All files', '*.*')])
@@ -1361,7 +1365,7 @@ class App(tk.Tk):
         save_settings(self.s)
 
     def _start(self, queued=False):
-        if self.maintenance or self.proc or (self.running_queue and not queued): return
+        if self.maintenance or self.proc or self.staging or (self.running_queue and not queued): return
         if not self.files or any(not Path(f).is_file() for f in self.files):
             messagebox.showwarning('Game files', 'A game file is missing. Check the selection.'); return
         is_nup = bool(self.files) and all(Path(f).suffix.lower() == '.nup' for f in self.files)
@@ -1380,21 +1384,53 @@ class App(tk.Tk):
             messagebox.showerror('Game files', str(exc)); return
         if self.icon_var.get().strip() and not Path(self.icon_var.get().strip()).is_file():
             messagebox.showwarning('Custom icon', 'The selected icon file does not exist.'); return
-        if is_nup and len(self.files) == 1:
-            folder, copied = Path(self.files[0]), None
-        else:
-            try: folder, copied = library.stage_folder(self.files)
-            except (OSError, ValueError) as e: messagebox.showerror('Game files', str(e)); return
-        mods = self._active_mods_dir() or next((d for d in (Path(folder) / 'mods', Path(self.files[0]).parent / 'mods') if d.is_dir()), None)
-        if not self.mods_enabled_var.get(): mods = None
-        elif self.mods_var.get().strip() and not Path(self.mods_var.get().strip()).is_dir():
+        if self.mods_enabled_var.get() and self.mods_var.get().strip() and not Path(self.mods_var.get().strip()).is_dir():
             messagebox.showwarning('Mods', 'Choose an existing mods folder or disable mods.'); return
-        cmd = build_cli_args(
-            folder, keys=self.keys, is_nup=is_nup, out=self.out, split=self.split, iml=self.iml,
-            app_name=self.app_name_var.get(), lang=self.lang_var.get(), bundle_id=self.bundle_id_var.get(),
-            show_fps=bool(self.show_fps_var.get()), icon=self.icon_var.get(),
-            mods_dir=str(mods) if mods else '', pso_ios_min=self.pso_min_var.get(),
+        snap = dict(
+            game=game,
+            queued=queued,
+            files=list(self.files),
+            keys=self.keys,
+            is_nup=is_nup,
+            out=self.out,
+            split=self.split,
+            iml=self.iml,
+            app_name=self.app_name_var.get(),
+            lang=self.lang_var.get(),
+            bundle_id=self.bundle_id_var.get(),
+            show_fps=bool(self.show_fps_var.get()),
+            icon=self.icon_var.get(),
+            mods_enabled=bool(self.mods_enabled_var.get()),
+            mods_active=self._active_mods_dir(),
+            pso_ios_min=self.pso_min_var.get(),
             clean_obj=bool(self.clean_obj_var.get()),
+            achievements=bool(self.achievements_var.get()),
+        )
+        if is_nup and len(self.files) == 1:
+            return self._launch_build(snap, Path(snap['files'][0]), None)
+        self.staging, self.cancelled = True, False
+        self.current, self.stages, self.queued_job = game, [], queued
+        self.result.pack_forget(); self.cap_card.pack_forget()
+        self._clear_log()
+        self._queue_label()
+        self.btn.set('running', 'Staging game files…', 0.0)
+        self.status.configure(text='Preparing build folder…', fg=MUTED)
+        self.cancel.pack(side='right', padx=(14, 0))
+        def stage():
+            try: folder, copied = library.stage_folder(snap['files'])
+            except (OSError, ValueError) as exc: self.q.put(('staged', (snap, None, None, exc)))
+            else: self.q.put(('staged', (snap, folder, copied, None)))
+        threading.Thread(target=stage, daemon=True).start()
+        return True
+
+    def _launch_build(self, snap, folder, copied):
+        mods = (snap['mods_active'] or next((d for d in (Path(folder) / 'mods', Path(snap['files'][0]).parent / 'mods') if d.is_dir()), None)) if snap['mods_enabled'] else None
+        cmd = build_cli_args(
+            folder, keys=snap['keys'], is_nup=snap['is_nup'], out=snap['out'], split=snap['split'], iml=snap['iml'],
+            app_name=snap['app_name'], lang=snap['lang'], bundle_id=snap['bundle_id'],
+            show_fps=snap['show_fps'], icon=snap['icon'],
+            mods_dir=str(mods) if mods else '', pso_ios_min=snap['pso_ios_min'],
+            clean_obj=snap['clean_obj'],
         )
         self.clean_obj_var.set(False)
         self._clear_log()
@@ -1402,21 +1438,48 @@ class App(tk.Tk):
         if copied: self._write(f'Copied (another drive, no hard link possible): {", ".join(copied)}\n', 'dim')
         self.out_ipa, self.cap_info, self.started, self.warn = None, None, time.time(), []
         env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
-        env['NXW_MODS_ENABLED'] = '1' if self.mods_enabled_var.get() else '0'
-        env['NXW_ACHIEVEMENTS'] = '1' if self.achievements_var.get() else '0'
+        env['NXW_MODS_ENABLED'] = '1' if snap['mods_enabled'] else '0'
+        env['NXW_ACHIEVEMENTS'] = '1' if snap['achievements'] else '0'
         if mods: env['NXW_MODS_DIR'] = str(mods); self._write(f'Mods  {mods}\n', 'dim')
         popen_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {'start_new_session': True}
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                          text=True, encoding='utf-8', errors='replace', bufsize=1, **popen_kw)
-        except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return
+        except OSError as e: messagebox.showerror('Cannot start the build', str(e)); self.proc = None; return False
         self.result.pack_forget(); self.cap_card.pack_forget()
-        self.current, self.stages, self.queued_job, self.cancelled = game, [], queued, False
+        self.current, self.stages, self.queued_job, self.cancelled = snap['game'], [], snap['queued'], False
         self._queue_label()
         self.btn.set('running', 'Starting…', 0.0); self.status.configure(text='', fg=MUTED)
         self.cancel.pack(side='right', padx=(14, 0))
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         return True
+
+    def _staged(self, snap, folder, copied, exc):
+        self.staging = False
+        if self.cancelled:
+            self.cancel.pack_forget()
+            self.running_queue = False
+            self.current, self.queued_job, self.cancelled = None, False, False
+            self._refresh()
+            self.status.configure(text='Build cancelled.', fg=BAD)
+            return
+        if exc is not None:
+            self.cancel.pack_forget()
+            if snap['queued']:
+                self.running_queue = False
+                self.live.configure(text='Queue paused. Check the first game and resume.')
+            self.current, self.queued_job = None, False
+            self._refresh()
+            self.status.configure(text='', fg=MUTED)
+            messagebox.showerror('Game files', str(exc))
+            return
+        if not self._launch_build(snap, folder, copied):
+            self.cancel.pack_forget()
+            if snap['queued']:
+                self.running_queue = False
+                self.live.configure(text='Queue paused. Check the first game and resume.')
+            self.current, self.queued_job = None, False
+            self._refresh()
 
     def _reader(self, p):
         for line in p.stdout:
@@ -1435,6 +1498,10 @@ class App(tk.Tk):
                 try: os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
                 except OSError: self.proc.terminate()
             self._write('Cancelled.\n', 'red'); self.cancelled = True
+        elif self.staging:
+            self.cancelled = True
+            self.status.configure(text='Cancelling staging…', fg=MUTED)
+            self._write('Cancelled.\n', 'red')
 
     def _pump(self):
         try:
@@ -1447,6 +1514,10 @@ class App(tk.Tk):
                         if cap: self.cap_info = cap
                         if self.proc and ('[RED]' in v or 'Error' in v): self.warn.append(v.strip())
                         self._write(v + '\n', 'red' if '[RED]' in v or 'Traceback' in v or 'Error' in v else None)
+                elif kind == 'staged': self._staged(*v)
+                elif kind == 'cache':
+                    w, fn = v
+                    if w.winfo_exists(): w.after(0, fn)
                 elif kind == 'exit': self._done(v)
                 elif kind == 'doctor': self._doctor_done(v)
                 elif kind == 'updates': self._update_result(*v)
@@ -1592,7 +1663,7 @@ class App(tk.Tk):
     def _close(self):
         if self.maintenance:
             messagebox.showinfo('Setup running', 'Let setup finish before closing the builder.'); return
-        if self.proc and self.proc.poll() is None:
+        if (self.proc and self.proc.poll() is None) or self.staging:
             if not messagebox.askyesno('Build running', 'Stop the build and close?'): return
             self._cancel()
         self._save_prefs()

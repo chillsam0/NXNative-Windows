@@ -273,7 +273,7 @@ def publish_library(label, on_progress=None):
     STORE.delete_prefix(prefix)
     shutil.rmtree(d, ignore_errors=True)
 
-def cache_outputs(key, digest, cached=False):
+def cache_outputs(key, digest, cached=False, cached_names=None):
     root = cache_path(digest); files = {}
     for label in ('mac', 'ios'):
         directory = stage_dir(label)
@@ -281,7 +281,7 @@ def cache_outputs(key, digest, cached=False):
         # fin(), paired vertex padding and the profile tables also need these on an iOS-only cache hit.
         required = [key + '_b.json'] + ([key + '_b.metal'] if label == 'mac' or key == dmsh_rt_compile.KEY else [])
         if label in TARGETS: required.append(key + '_b.metallib')
-        have = STORE.names(f'{root}/{label}/') if cached else set()
+        have = cached_names if cached_names is not None else (STORE.names(f'{root}/{label}/') if cached else set())
         names = required + [key + s + ext for s in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv', '_bl0', '_bl1', '_bl3') for ext in ('.metallib', '.json', '.metal')
                             if (label == 'mac' or ext != '.metal') and (ext != '.metallib' or label in TARGETS)]
         found = [n for n in names if (f'{root}/{label}/{n}' in have if cached else os.path.exists(os.path.join(directory, n)))]
@@ -289,21 +289,25 @@ def cache_outputs(key, digest, cached=False):
         files[label] = found
     return root, files
 
-def restore_cache(key, digest):
-    found = cache_outputs(key, digest, cached=True)
+def restore_cache(key, digest, found=None):
+    if found is None: found = cache_outputs(key, digest, cached=True)
     if not found: return False
     root, files = found
-    for label, names in files.items():
-        directory = stage_dir(label)
-        for name in names:
-            src = f'{root}/{label}/{name}'; dst = os.path.join(directory, name)
-            if name.endswith('.json'):
-                data = STORE.get(src)
-                if data is None: return False   # pruned by another build since the look above: a miss, which builds it
-                tmp = dst + '.tmp-' + str(os.getpid()) + '-' + str(threading.get_ident())
-                with open(tmp, 'wb') as f: f.write(re.sub(rb'("chain"\s*:\s*")[^"]*"', rb'\g<1>' + CHAIN.encode() + b'"', data, count=1))
-                os.replace(tmp, dst)
-            elif not STORE.to_file(src, dst): return False
+    entries = [(f'{root}/{label}/{name}', os.path.join(stage_dir(label), name), name.endswith('.json'))
+               for label, names in files.items() for name in names]
+    blobs = STORE.get_many([src for src, _, _ in entries])
+    if any(src not in blobs for src, _, _ in entries): return False   # pruned by another build since the look above: a miss, which builds it
+    for src, dst, is_json in entries:
+        data = blobs[src]
+        if is_json: data = re.sub(rb'("chain"\s*:\s*")[^"]*"', rb'\g<1>' + CHAIN.encode() + b'"', data, count=1)
+        tmp = dst + '.tmp-' + str(os.getpid()) + '-' + str(threading.get_ident())
+        try:
+            with open(tmp, 'wb') as f: f.write(data)
+            os.replace(tmp, dst)
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
     return True
 
 def cache_lookup(key, digest, rule_fp, code_fp):   # whether the cache holds the shader's outputs; they are restored when the shader is finished (fin), so they are on disk only while it is in flight
@@ -1179,7 +1183,7 @@ def progress(step, done=None, total=None, force=False, **extra):
 
 packs, jobs, c1s = {}, {}, {}
 packs_lock = threading.Lock()
-digests, rule_fps, cache_reasons, cache_hits = {}, {}, {}, set()
+digests, rule_fps, cache_reasons, cache_hits = {}, {}, {}, {}
 def rec_of(key):
     """→ (package name, the shader's record), found by its key and read from the package each time, not kept (see record_index). Not by the map row's index: a package from another
     shader_split.py run than the map translated every row after a dropped or added one from its neighbour's bytes (issue #1841: Ocarina of Time's present pass ran a terrain pixel
@@ -1211,12 +1215,34 @@ def plain_digest(k):   # a paired pixel shader's key, also when it is not built 
     return shader_key(k, *rec_of(k)) if k in loc else 'missing'
 for key in keys:
     if PAIRS.get(key): digests[key] = pair_keyed(digests[key], [plain_digest(p) for p in sorted(PAIRS[key])])
+_cached_shader_names = set() if SOURCE_ONLY or not keys else STORE.names('shader/')
+_missed_keys = []
 for i, key in enumerate(keys):
     name = loc[key][0]
     rule_fps[key] = hashlib.sha256(shader_rule_source(name) + ','.join(sorted(PAIRS.get(key, ()))).encode()).hexdigest()   # the vertex shader must be rebuilt when its pairs change (vs_pad)
-    hit, cache_reasons[key] = (False, 'source only') if SOURCE_ONLY else cache_lookup(key, digests[key], rule_fps[key], CODE_FP)
-    if hit: cache_hits.add(key)
+    if SOURCE_ONLY:
+        cache_reasons[key] = 'source only'
+    else:
+        found = cache_outputs(key, digests[key], cached=True, cached_names=_cached_shader_names)
+        if found:
+            cache_hits[key] = found
+            cache_reasons[key] = 'hit'
+            PRE_STATS['hit'] += 1
+        else:
+            _missed_keys.append(key)
     progress('cache check', i + 1, len(keys), force=i + 1 == len(keys), cached=len(cache_hits))
+del _cached_shader_names
+if _missed_keys:
+    _miss_meta = STORE.get_many([cache_meta_path(k) for k in _missed_keys])
+    for key in _missed_keys:
+        old = json.loads(_miss_meta.get(cache_meta_path(key)) or b'null')
+        if old and old.get('code_fp') != CODE_FP: reason = 'code fingerprint changed: all rebuilt'
+        elif old and old.get('rule_fp') != rule_fps[key]: reason = 'rule changed'
+        else: reason = 'new key'
+        cache_reasons[key] = reason
+        PRE_STATS['miss'] += 1; PRE_STATS[reason] += 1
+    del _miss_meta
+del _missed_keys
 NMISS = sum(1 for k in keys if k not in cache_hits)
 xerr = {}
 def xlate_errors(r):
@@ -1236,7 +1262,7 @@ def translate(batch):
     return wb
 def restored(key, wb):
     """A cache hit's outputs back on disk while it is finished. When another build pruned them since the look (cache_lookup), the shader is translated now, in the batch's folder: False"""
-    if restore_cache(key, digests[key]): return True
+    if restore_cache(key, digests[key], found=cache_hits.get(key) if isinstance(cache_hits, dict) else None): return True
     PRE_STATS['hit'] -= 1; PRE_STATS['miss'] += 1; PRE_STATS['pruned meanwhile'] += 1
     jobs[key], c1s[key] = job_for(key, loc[key][0], rec_of(key)[1], wb)
     jp = os.path.join(wb, f'job1_{key}.json'); json.dump([jobs[key]], open(jp, 'w'))

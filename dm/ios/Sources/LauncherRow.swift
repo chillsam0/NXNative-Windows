@@ -13,6 +13,31 @@ extension LauncherModel {
     func binding(_ s: Setting) -> Binding<String> { Binding(get: { self.values[s.env] ?? s.def }, set: { self.values[s.env] = $0 }) }
 }
 
+/// Posts a VoiceOver announcement for an asynchronous status update, ignoring empty messages.
+func postAccessibilityAnnouncement(_ message: String) {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    #if os(macOS)
+    guard let app = NSApp else { return }
+    let target: Any
+    if let window = app.mainWindow {
+        target = window
+    } else {
+        target = app
+    }
+    NSAccessibility.post(
+        element: target,
+        notification: .announcementRequested,
+        userInfo: [
+            .announcement: trimmed,
+            .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+        ]
+    )
+    #elseif canImport(UIKit)
+    UIAccessibility.post(notification: .announcement, argument: trimmed)
+    #endif
+}
+
 /// Raw deflate (RFC 1951) to exactly `size` bytes, or nil: a newer SDK's compressed title area in control.nacp (LauncherPublisher)
 private func inflateRawDeflate(_ data: Data, to size: Int) -> Data? {
     var out = [UInt8](repeating: 0, count: size + 1)
@@ -367,7 +392,12 @@ struct InfoButton: View {
         Button { shown.toggle() } label: {
             Image(systemName: "info.circle").symbolVariant(shown ? .fill : .none)
                 .foregroundStyle(shown || over ? HierarchicalShapeStyle.primary : .secondary)
-                .padding(Self.reach).contentShape(.rect)
+                #if os(macOS)
+                .padding(Self.reach)
+                #else
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
         #if os(macOS)
@@ -377,7 +407,9 @@ struct InfoButton: View {
         .animation(.easeOut(duration: 0.1), value: over)
         .help(text)
         #else
-        .padding(-Self.reach)
+        .padding(.vertical, -10)
+        .padding(.leading, -8)
+        .padding(.trailing, -Self.reach)
         .popover(isPresented: $shown) {
             // The popover takes its content's ideal size, so the text must report its wrapped height; the scroll view keeps the largest text sizes readable.
             ScrollView {
@@ -600,13 +632,14 @@ private struct PointerOver: NSViewRepresentable {
 #endif
 
 /// A choice of two or three short options as one control: equal-width segments in a track with an accent-coloured sliding thumb.
-/// Dragging outside cancels before release; left/right arrows (macOS) and VoiceOver adjust it.
+/// Dragging outside cancels before release; left/right arrows and VoiceOver adjust it.
 struct SlidingChoice: View {
     let title: String
     let options: [[String]]   // [value, label]
     let value: String
     let set: (String) -> Void
     @State private var held: Int?
+    @State private var trackHeight: CGFloat = Self.height
     @Environment(\.isEnabled) private var enabled
     #if os(macOS)
     @Environment(\.controlActiveState) private var active
@@ -632,19 +665,36 @@ struct SlidingChoice: View {
         let chosen = options.firstIndex { $0[0] == value } ?? 0, at = held ?? chosen
         let key = isKey
         let thumb = RoundedRectangle(cornerRadius: 6)
-            .frame(width: cell - 4, height: Self.height - 4)
+            .frame(width: cell - 4)
+            .padding(.vertical, 2)
             .scaleEffect(held == nil ? 1 : 0.96)
             .offset(x: (CGFloat(at) - CGFloat(count - 1) / 2) * cell)
-        let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: Self.height + 48)
+        let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: max(trackHeight, Self.height) + 48)
         ZStack {
-            RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.08))
             if !options.isEmpty {
-                thumb.foregroundStyle(key ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.18)))
-                labels(cell).foregroundStyle(.primary)
-                if key { labels(cell).foregroundStyle(.white).mask(thumb) }
+                labels(cell)
+                    .padding(.vertical, 4)
+                    .frame(width: Self.width, minHeight: Self.height)
+                    .foregroundStyle(.primary)
+                if key {
+                    labels(cell)
+                        .padding(.vertical, 4)
+                        .frame(width: Self.width, minHeight: Self.height)
+                        .foregroundStyle(.white)
+                        .mask(thumb)
+                }
             }
         }
-        .frame(width: Self.width, height: Self.height)
+        .frame(width: Self.width, minHeight: Self.height)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.08))
+                if !options.isEmpty {
+                    thumb.foregroundStyle(key ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.18)))
+                }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { trackHeight = $0 }
         .animation(still ? nil : .spring(duration: 0.25, bounce: 0), value: at)
         .animation(.easeOut(duration: 0.1), value: held == nil)
         .opacity(enabled ? 1 : 0.5)
@@ -658,12 +708,25 @@ struct SlidingChoice: View {
                 if let held, options.indices.contains(held), held != chosen { set(options[held][0]) }
                 held = nil
             })
-        #if os(macOS)
         .focusable(interactions: .activate)
         .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
+        #if os(macOS)
         .onMoveCommand { direction in
             let next = chosen + (direction == .right ? 1 : direction == .left ? -1 : 0)
             if next != chosen, options.indices.contains(next) { set(options[next][0]) }
+        }
+        #else
+        .onKeyPress(.leftArrow) {
+            guard enabled else { return .ignored }
+            let next = chosen - 1
+            if options.indices.contains(next) { set(options[next][0]) }
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard enabled else { return .ignored }
+            let next = chosen + 1
+            if options.indices.contains(next) { set(options[next][0]) }
+            return .handled
         }
         #endif
         .accessibilityElement(children: .ignore)
@@ -782,6 +845,7 @@ struct LanPeersRow: View {
             }
             TextField("192.168.0.101, 192.168.0.102", text: $text)
                 .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Players on this network")
                 .disabled(locked)
                 .padding(.leading, 30)
                 .onChange(of: text) { _, new in
@@ -831,6 +895,7 @@ struct PrewarmManifestRow: View {
             }
             .disabled(updating)
         }
+        .onChange(of: status) { _, new in postAccessibilityAnnouncement(new) }
     }
 }
 
@@ -916,6 +981,7 @@ struct AdvancedSettingsContent: View {
             ForEach(Array(sections.enumerated()), id: \.element) { i, section in
                 let rows = m.rows(in: section, basic: false)
                 Text(section).font(.headline).padding(.leading, 10).padding(.top, i == 0 ? 4 : 24).padding(.bottom, 8)
+                    .accessibilityAddTraits(.isHeader)
                 Box {
                     ForEach(rows) { SettingLine($0, m).equatable() }
                     if peersInControls && section == "Controls" { LanPeersRow(m: m) }
@@ -923,10 +989,12 @@ struct AdvancedSettingsContent: View {
             }
             if showPeers && !peersInControls {
                 Text("Network").font(.headline).padding(.leading, 10).padding(.top, sections.isEmpty ? 4 : 24).padding(.bottom, 8)
+                    .accessibilityAddTraits(.isHeader)
                 Box { LanPeersRow(m: m) }
             }
             if !files.isEmpty {
                 Text(files.count == 1 ? "Env file" : "Env files").font(.headline).padding(.leading, 10).padding(.top, 24).padding(.bottom, 8)
+                    .accessibilityAddTraits(.isHeader)
                 ForEach(Array(files.enumerated()), id: \.offset) { i, file in
                     Box {
                         ForEach(file.lines, id: \.key) { line in

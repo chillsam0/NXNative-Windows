@@ -42,6 +42,7 @@ struct FreshnessLine: View {
         HStack(spacing: 6) {
             Image(systemName: icon)
                 .foregroundStyle(color)
+                .accessibilityHidden(true)
             Text(freshness.summary)
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -24,6 +24,7 @@
 # Usage: rpf6.py <main NSO> <file.rpf> [--extract <dir>] lists (or extracts) the files.
 import os, struct, sys, re
 from itertools import chain
+from pathlib import PurePosixPath, PureWindowsPath
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import open
 from uepak import aes_decrypt
@@ -132,6 +133,31 @@ def key_from_immediates(img, text):
                     break
         at = img.find(SETUP_OUNCE, at + 4, end)
 
+def _validate_entry_name(archive_path, name):
+    """Reject empty, traversal, separator, NUL, or drive-prefixed RPF6 entry names."""
+    if not name or name in ('.', '..') or '/' in name or '\\' in name or '\0' in name or PureWindowsPath(name).drive:
+        raise ValueError(f'{archive_path}: unsafe entry name {name!r}')
+
+def extract_path(out, rel_path):
+    """Resolve rel_path under out, raising ValueError if it is absolute, has a drive prefix, traverses, or escapes out."""
+    if not isinstance(rel_path, str) or not rel_path or '\0' in rel_path or '\\' in rel_path:
+        raise ValueError(f'unsafe extraction path {rel_path!r}')
+    posix, win = PurePosixPath(rel_path), PureWindowsPath(rel_path)
+    if os.path.isabs(rel_path) or posix.is_absolute() or win.is_absolute() or win.drive or win.root:
+        raise ValueError(f'unsafe extraction path {rel_path!r}: absolute path or drive prefix')
+    parts = rel_path.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise ValueError(f'unsafe extraction path {rel_path!r}: invalid path component')
+    out_root = os.path.realpath(out)
+    dest = os.path.realpath(os.path.join(out_root, *parts))
+    try:
+        common = os.path.commonpath([out_root, dest])
+    except ValueError as exc:
+        raise ValueError(f'unsafe extraction path {rel_path!r}: escapes {out_root}') from exc
+    if common != out_root or dest == out_root:
+        raise ValueError(f'unsafe extraction path {rel_path!r}: escapes {out_root}')
+    return dest
+
 class Rpf:
     def __init__(self, path, key):
         h = header(path)
@@ -148,6 +174,7 @@ class Rpf:
         def walk(i, prefix):
             h, a, b, c, _ = self.raw[i]
             name = names.get(h, f'#{h:08x}')
+            if i: _validate_entry_name(path, name)
             if b & 0x80000000:
                 first, count = b & 0x7fffffff, c
                 if first + count > n: raise ValueError(f'{path}: directory entry {i} runs past the table')
@@ -201,5 +228,5 @@ if __name__ == '__main__':
         for e in r.files:
             print(f'{"rsc" if e[3] is None else e[3]:>10} {"z" if e[4] else "-"} {e[0]}')
             if out:
-                p = os.path.join(out, e[0]); os.makedirs(os.path.dirname(p), exist_ok=True)
+                p = extract_path(out, e[0]); os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, 'wb') as g: g.write(r.read(f, e, z))

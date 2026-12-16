@@ -72,8 +72,10 @@ static int directory_closedir(DIR *d) {
 
 static int checks, fails;
 static void drop_indexes(void) {   // the read-only folders' name indexes, built again at the next lookup
-    for (dir_index **slot = g_dir_index; slot < g_dir_index + DIR_INDEX_SLOTS; slot++)
-        while (*slot) { dir_index *x = *slot; *slot = x->next; free(x->e); free(x->pool); free(x->path); free(x); }
+    for (size_t i = 0; i < DIR_INDEX_SLOTS; i++) {
+        dir_index *x = atomic_exchange(&g_dir_index[i], NULL);
+        while (x) { dir_index *next = x->next; dir_index_free(x); x = next; }
+    }
 }
 static void create_empty_file(const char *path) {
     FILE *f = fopen(path, "w");

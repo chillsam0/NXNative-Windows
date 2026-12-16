@@ -122,6 +122,17 @@ func checkLauncherLayout(_ model: LauncherModel, defaults: UserDefaults) -> Int 
     expect(CloudSavesRow.fitting("/Volumes/SSD/saves") == ["/Volumes/SSD/saves", "…/SSD/saves", "…/saves"] && CloudSavesRow.fitting("/saves") == ["/saves"] && CloudSavesRow.fitting(CloudSavesRow.drive) == ["iCloud Drive"],
            "so does a path outside iCloud Drive; a single folder is shown whole")
 
+    // SlidingChoice dynamic sizing keeps its default width and minimum height on macOS, and accessibility announcements handle empty/non-empty inputs safely
+    autoreleasepool {
+        let choice = NSHostingView(rootView: SlidingChoice(title: "Frame rate", options: [["30", "30"], ["60", "60"]], value: "60", set: { _ in }))
+        let size = choice.fittingSize
+        expect(abs(size.width - SlidingChoice.width) <= 1 && size.height >= SlidingChoice.height && size.height <= SlidingChoice.height + 1,
+               "SlidingChoice keeps its default dimensions with minHeight sizing (\(size))")
+    }
+    postAccessibilityAnnouncement("")
+    postAccessibilityAnnouncement("   \n\t ")
+    postAccessibilityAnnouncement("Checking the cloud save…")
+
     // The window keeps a margin to the screen's top and bottom edges, by the screen's height (LauncherWindowLayout.margin): 56 pt on this one
     let visible = NSRect(x: -1920, y: 40, width: 1920, height: 900)
     func screen(_ height: CGFloat) -> NSRect { NSRect(x: 0, y: 0, width: 1800, height: height) }

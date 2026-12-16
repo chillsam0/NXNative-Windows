@@ -144,6 +144,16 @@ struct ContentView: View {
         } message: {
             Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
         }
+        .onChange(of: state.repairSummary) { _, summary in
+            if let summary, !summary.isEmpty {
+                AccessibilityAnnouncer.announce(summary)
+            }
+        }
+        .onChange(of: state.buildExitStatus) { _, status in
+            if let status {
+                AccessibilityAnnouncer.announce(status.summary)
+            }
+        }
     }
 
     // MARK: - Toolbar Status Pills
@@ -157,6 +167,7 @@ struct ContentView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.circle.fill")
+                        .accessibilityHidden(true)
                     Text("Update Available")
                 }
             }
@@ -186,7 +197,9 @@ struct ContentView: View {
                 state.showingUpdateSheet = true
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "shippingbox.fill").foregroundStyle(.green)
+                    Image(systemName: "shippingbox.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
                     Text("Open Update DMG")
                 }
             }
@@ -206,10 +219,14 @@ struct ContentView: View {
                     ProgressView().controlSize(.mini)
                     Text(state.isRepairing ? "Repairing…" : "Checking…")
                 } else if state.environmentIssueCount == 0 && !state.healthChecks.isEmpty {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
                     Text("Environment Ready")
                 } else {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
                     Text("\(state.environmentIssueCount) Env Issue\(state.environmentIssueCount == 1 ? "" : "s")")
                 }
             }
@@ -226,6 +243,7 @@ struct ContentView: View {
                     Image(systemName: state.environmentIssueCount == 0 && !state.healthChecks.isEmpty ? "checkmark.shield.fill" : "wrench.and.screwdriver.fill")
                         .font(.title3)
                         .foregroundStyle(state.environmentIssueCount == 0 && !state.healthChecks.isEmpty ? .green : .orange)
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Environment Check & Repair")
@@ -264,13 +282,14 @@ struct ContentView: View {
                         .disabled(state.isCheckingHealth)
 
                         if state.environmentIssueCount == 0 {
-                            Button {
+                            AccessibleIconButton(
+                                systemImage: "xmark",
+                                accessibilityLabel: "Hide environment panel",
+                                help: "Hide environment panel"
+                            ) {
                                 withAnimation { state.showEnvironmentPanel = false }
-                            } label: {
-                                Image(systemName: "xmark")
                             }
                             .buttonStyle(.borderless)
-                            .help("Hide environment panel")
                         }
                     }
                 }
@@ -322,6 +341,7 @@ struct ContentView: View {
                                 Image(systemName: state.repairSucceeded == true ? "checkmark.circle.fill" : "xmark.octagon.fill")
                                     .foregroundStyle(state.repairSucceeded == true ? .green : .red)
                                     .font(.caption)
+                                    .accessibilityHidden(true)
                                 Text(summary)
                                     .font(.caption.weight(.medium))
                             }
@@ -375,11 +395,17 @@ struct ContentView: View {
     private func envStatusIcon(_ status: ToolCheckItem.Status) -> some View {
         switch status {
         case .ok:
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
         case .warning:
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
         case .missing:
-            Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+            Image(systemName: "xmark.octagon.fill")
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
         }
     }
 
@@ -403,30 +429,29 @@ struct ContentView: View {
 
                 // Input & Keys row
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text("Game Input")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 82, alignment: .leading)
-                        TextField("Drop NSP/XCI/dump folder or Switch 2 .nup file here…", text: $state.buildConfig.inputPath)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Choose…") { pickInputPath() }
-                    }
+                    AccessiblePathRow(
+                        title: "Game Input",
+                        placeholder: "Drop NSP/XCI/dump folder or Switch 2 .nup file here…",
+                        text: $state.buildConfig.inputPath,
+                        labelWidth: 82,
+                        labelFont: .subheadline,
+                        labelColor: .secondary,
+                        spacing: 8,
+                        onChoose: { pickInputPath() }
+                    )
 
-                    HStack(spacing: 8) {
-                        Text("prod.keys")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 82, alignment: .leading)
-                        TextField(
-                            state.buildConfig.inputPath.isEmpty || state.buildConfig.likelyRequiresKeys
-                                ? "Required for Switch 1 NSP/XCI"
-                                : "Optional for Switch 2 .nup / dump",
-                            text: $state.buildConfig.keysPath
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        Button("Choose…") { pickKeysFile() }
-                    }
+                    AccessiblePathRow(
+                        title: "prod.keys",
+                        placeholder: state.buildConfig.inputPath.isEmpty || state.buildConfig.likelyRequiresKeys
+                            ? "Required for Switch 1 NSP/XCI"
+                            : "Optional for Switch 2 .nup / dump",
+                        text: $state.buildConfig.keysPath,
+                        labelWidth: 82,
+                        labelFont: .subheadline,
+                        labelColor: .secondary,
+                        spacing: 8,
+                        onChoose: { pickKeysFile() }
+                    )
                 }
 
                 // Primary action bar + More Options toggle
@@ -490,36 +515,46 @@ struct ContentView: View {
 
     private var moreBuildOptionsView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Output")
-                    .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField(state.appsFolder.isEmpty ? "Default: beside the build folder" : "Default: Apps folder, \(state.appsFolder)",
-                          text: $state.buildConfig.outputPath)
-                    .textFieldStyle(.roundedBorder)
-                Button("Choose…") { pickOutputPath() }
-            }
-            HStack(spacing: 8) {
-                Text("Work Dir")
-                    .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField(state.buildsFolder.isEmpty ? "Optional build cache folder (--work-dir)" : "Default: Builds folder, \(state.buildsFolder)",
-                          text: $state.buildConfig.workDir)
-                    .textFieldStyle(.roundedBorder)
-                Button("Choose…") { pickFolderInto($state.buildConfig.workDir) }
-            }
-            HStack(spacing: 8) {
-                Text("DLC Folder")
-                    .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Optional NUP separate DLC folder (--aoc-dir)", text: $state.buildConfig.aocDir)
-                    .textFieldStyle(.roundedBorder)
-                Button("Choose…") { pickFolderInto($state.buildConfig.aocDir) }
-            }
-            HStack(spacing: 8) {
-                Text("Custom Icon")
-                    .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Optional PNG/JPEG (--icon)", text: $state.buildConfig.iconPath)
-                    .textFieldStyle(.roundedBorder)
-                Button("Choose…") { pickFileInto($state.buildConfig.iconPath) }
-            }
+            AccessiblePathRow(
+                title: "Output",
+                placeholder: state.appsFolder.isEmpty ? "Default: beside the build folder" : "Default: Apps folder, \(state.appsFolder)",
+                text: $state.buildConfig.outputPath,
+                labelWidth: 82,
+                labelFont: .caption,
+                labelColor: .secondary,
+                spacing: 8,
+                onChoose: { pickOutputPath() }
+            )
+            AccessiblePathRow(
+                title: "Work Dir",
+                placeholder: state.buildsFolder.isEmpty ? "Optional build cache folder (--work-dir)" : "Default: Builds folder, \(state.buildsFolder)",
+                text: $state.buildConfig.workDir,
+                labelWidth: 82,
+                labelFont: .caption,
+                labelColor: .secondary,
+                spacing: 8,
+                onChoose: { pickFolderInto($state.buildConfig.workDir) }
+            )
+            AccessiblePathRow(
+                title: "DLC Folder",
+                placeholder: "Optional NUP separate DLC folder (--aoc-dir)",
+                text: $state.buildConfig.aocDir,
+                labelWidth: 82,
+                labelFont: .caption,
+                labelColor: .secondary,
+                spacing: 8,
+                onChoose: { pickFolderInto($state.buildConfig.aocDir) }
+            )
+            AccessiblePathRow(
+                title: "Custom Icon",
+                placeholder: "Optional PNG/JPEG (--icon)",
+                text: $state.buildConfig.iconPath,
+                labelWidth: 82,
+                labelFont: .caption,
+                labelColor: .secondary,
+                spacing: 8,
+                onChoose: { pickFileInto($state.buildConfig.iconPath) }
+            )
 
             HStack(spacing: 10) {
                 TextField("App Name", text: $state.buildConfig.appName).textFieldStyle(.roundedBorder)
@@ -572,13 +607,19 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: job.appPath == nil ? "hammer" : "arrow.triangle.2.circlepath")
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Text(job.title).lineLimit(1)
                         Text(job.appPath == nil ? "build" : "rebuild")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button { state.removeQueued(job.id) } label: { Image(systemName: "xmark.circle") }
-                            .buttonStyle(.borderless)
-                            .help("Remove from the queue")
+                        AccessibleIconButton(
+                            systemImage: "xmark.circle",
+                            accessibilityLabel: "Remove \(job.title) from build queue",
+                            help: "Remove from the queue"
+                        ) {
+                            state.removeQueued(job.id)
+                        }
+                        .buttonStyle(.borderless)
                     }
                     .font(.callout)
                 }
@@ -594,6 +635,7 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: done.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
                             .foregroundStyle(done.succeeded ? .green : .red)
+                            .accessibilityHidden(true)
                         Text(done.title).lineLimit(1)
                         Text(done.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                         Spacer()
@@ -614,6 +656,7 @@ struct ContentView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 44, height: 44)
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     if let info = state.buildDetectedGame {
@@ -633,6 +676,7 @@ struct ContentView: View {
                         HStack(spacing: 6) {
                             Image(systemName: status.isSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
                                 .foregroundStyle(status.isSuccess ? .green : .red)
+                                .accessibilityHidden(true)
                             Text(status.summary)
                                 .font(.caption)
                         }
@@ -736,6 +780,7 @@ struct ContentView: View {
                         Image(systemName: "square.grid.2x2")
                             .font(.title)
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Text("No built Mac games yet")
                             .font(.subheadline.weight(.medium))
                         Text("Build a Mac app above, drop a built .app bundle onto this window, or click Scan Folder.")
@@ -1031,12 +1076,14 @@ private struct SimpleGameCard: View {
                     .disabled(isRebuilding)
                 }
 
-                Button(action: onConfigure) {
-                    Image(systemName: "slider.horizontal.3")
-                }
+                AccessibleIconButton(
+                    systemImage: "slider.horizontal.3",
+                    accessibilityLabel: "Configure \(game.name)",
+                    help: "Settings, cheats, saves, and logs",
+                    action: onConfigure
+                )
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Settings, cheats, saves, and logs")
             }
             .padding([.horizontal, .bottom], 10)
         }
@@ -1081,6 +1128,7 @@ struct GameArtworkView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
+                    .accessibilityHidden(true)
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
@@ -1088,7 +1136,9 @@ struct GameArtworkView: View {
                     Image(systemName: "gamecontroller.fill")
                         .font(.system(size: size * 0.38))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
+                .accessibilityHidden(true)
             }
         }
         .frame(width: size, height: size)

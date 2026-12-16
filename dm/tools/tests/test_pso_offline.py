@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import tracemalloc
 from unittest import mock
@@ -728,6 +729,86 @@ class Build(BuildCase):
         h = hashlib.sha256()
         for name in ('c_b', 'f_b', 'v_b', 'v_bp'): h.update(name.encode() + b'\0'); h.update(hashlib.sha256((self.lib / f'{name}.metallib').read_bytes()).digest())
         self.assertEqual(po.library_digest(self.lib, bases, computes), h.hexdigest())
+
+    def test_library_digest_reuses_cached_digests(self):
+        bases, computes = [('v_bp', 'main0_z', 'f_b', 'main0'), ('v_b', 'main0', 'c_b', 'main0')], [('c_b', 'main0')]
+        expected_first = po.library_digest(self.lib, bases[:1])
+        expected_all = po.library_digest(self.lib, bases, computes)
+        opens, reuse_calls = [], 0
+        orig_open, orig_reuse = po.romfs.open, po.romfs.reuse_descriptors
+        def counting_open(path, *args, **kwargs):
+            opens.append(Path(path).name)
+            return orig_open(path, *args, **kwargs)
+        @contextlib.contextmanager
+        def counting_reuse(*args, **kwargs):
+            nonlocal reuse_calls
+            reuse_calls += 1
+            with orig_reuse(*args, **kwargs):
+                yield
+        digests = {}
+        with mock.patch.object(po.romfs, 'open', counting_open), mock.patch.object(po.romfs, 'reuse_descriptors', counting_reuse):
+            self.assertEqual(po.library_digest(self.lib, bases[:1], digests=digests), expected_first)
+            self.assertEqual(sorted(opens), ['f_b.metallib', 'v_bp.metallib'])
+            self.assertEqual(reuse_calls, 1)
+            self.assertEqual(set(digests), {'f_b', 'v_bp'})
+            self.assertTrue(all(isinstance(v, bytes) and len(v) == 32 for v in digests.values()))
+            self.assertEqual(po.library_digest(self.lib, bases[:1], digests=digests), expected_first)
+            self.assertEqual(len(opens), 2)
+            self.assertEqual(reuse_calls, 1)
+            self.assertEqual(po.library_digest(self.lib, bases, computes, digests=digests), expected_all)
+            self.assertEqual(sorted(opens), ['c_b.metallib', 'f_b.metallib', 'v_b.metallib', 'v_bp.metallib'])
+            self.assertEqual(reuse_calls, 2)
+            self.assertEqual(po.library_digest(self.lib, bases, computes, digests=digests), expected_all)
+            self.assertEqual(len(opens), 4)
+            self.assertEqual(reuse_calls, 2)
+
+    def test_batched_multi_arch_hashes_each_metallib_once(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        computes = [('c_b', f'comp{i}') for i in range(3)]
+        runner, _ = self.batched_runner()
+        opens, digest_calls, in_digest = [], 0, 0
+        lock = threading.Lock()
+        orig_open, orig_digest = po.romfs.open, po.library_digest
+        def counting_open(path, *args, **kwargs):
+            name = Path(path).name
+            with lock:
+                if in_digest and name.endswith('.metallib'): opens.append(name)
+            return orig_open(path, *args, **kwargs)
+        def counting_digest(*args, **kwargs):
+            nonlocal digest_calls, in_digest
+            with lock:
+                digest_calls += 1
+                in_digest += 1
+            try:
+                return orig_digest(*args, **kwargs)
+            finally:
+                with lock:
+                    in_digest -= 1
+        with mock.patch.object(self, 'fake_run', runner), \
+                mock.patch.object(po, 'plan', return_value=(bases, [], {})), \
+                mock.patch.object(po, 'plan_compute', return_value=(computes, {})), \
+                mock.patch.object(po.romfs, 'open', counting_open), \
+                mock.patch.object(po, 'library_digest', counting_digest):
+            self.assertEqual(self.main('--gpu', 'g18p,g17p', '--batch-size', '2', '--jobs', '2', '--os-min', '27.0'), 0)
+        groups = po.groups_of(bases, computes, 2)
+        self.assertEqual(digest_calls, 1 + 2 * len(groups))   # 1 build-level + 2 archs * (3 base + 1 compute batches)
+        self.assertEqual(sorted(opens), ['c_b.metallib', 'f_b.metallib', 'v_bp.metallib'])
+        for arch in ('applegpu_g18p', 'applegpu_g17p'):
+            for name, grp, cgrp in groups:
+                cfg = po.script(self.lib, grp, cgrp, po.host_constants('ios', '27.0'))
+                expected_key = po.archive_key(cfg, po.library_digest(self.lib, grp, cgrp), arch, 'ios', '27.0', self.compiler)
+                self.assertEqual((self.work / f'batches.{arch}' / name / f'key.{arch}').read_text().strip(), expected_key)
+        # Direct compile_batches(..., digests=None) also hashes each library at most once across base and concurrent compute batches.
+        opens.clear(); digest_calls = 0
+        work2 = self.t / 'work_direct'
+        work2.mkdir()
+        with mock.patch.object(po.subprocess, 'run', runner), \
+                mock.patch.object(po.romfs, 'open', counting_open), \
+                mock.patch.object(po, 'library_digest', counting_digest), \
+                contextlib.redirect_stdout(io.StringIO()):
+            po.compile_batches(self.lib, bases, work2, work2 / 'applegpu_g18p.mtl4a.partial', 'applegpu_g18p', 'ios', '27.0', self.compiler, 2, computes, jobs=2, compute_size=2)
+        self.assertEqual(digest_calls, 1 + 5)   # 1 pre-population + 5 batch calls
+        self.assertEqual(sorted(opens), ['c_b.metallib', 'f_b.metallib', 'v_bp.metallib'])
 
     def test_library_content_invalidates_archive(self):
         self.main()

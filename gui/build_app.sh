@@ -92,8 +92,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 </plist>
 EOF
 
-# Ad-hoc sign so macOS Gatekeeper / launch services accept the bundle locally.
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Ad-hoc sign so macOS Gatekeeper / launch services and the in-app updater accept the bundle.
+codesign --force --deep --sign - "$APP_BUNDLE"
 touch "$APP_BUNDLE"
 
 echo "Packaged app: $APP_BUNDLE"

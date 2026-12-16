@@ -73,7 +73,8 @@ typedef struct thr {
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
-    struct thr *next;          // Wait chain
+    struct thr *wprev, *wnext; // Intrusive wait bucket chain (G held)
+    struct wait_bucket *wbucket; // Bucket/list while waiting, or NULL (G held)
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
@@ -143,7 +144,12 @@ static _Thread_local thr_t *t_cur_thr;
 // Fast _Thread_local lookup with TSD fallback for unit tests (t_preempt.c) that bind g_keythr directly
 static inline thr_t *cur_thr(void) { thr_t *t = t_cur_thr; return t ? t : pthread_getspecific(g_keythr); }
 static uint64_t g_next_id = 0x51;
-static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
+enum { WAIT_BUCKETS = 256, WAIT_BUCKET_MASK = WAIT_BUCKETS - 1 };
+typedef struct wait_bucket { thr_t *head, *tail; } wait_bucket_t;
+static wait_bucket_t g_wait_lock[WAIT_BUCKETS];   // Kind 1: ArbitrateLock / lock_handoff (keyed by waddr)
+static wait_bucket_t g_wait_cond[WAIT_BUCKETS];   // Kind 2: WaitProcessWideKeyAtomic / SignalProcessWideKey (keyed by wkey)
+static wait_bucket_t g_wait_addr[WAIT_BUCKETS];   // Kind 3: WaitForAddress / SignalToAddress (keyed by waddr)
+static wait_bucket_t g_wait_sync;                 // Kind 4: WaitSynchronization
 
 static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -318,19 +324,69 @@ void dm_host_lock(pthread_mutex_t *m) {
 }
 
 // ---------- Wait primitives (called holding G) ----------
-static void wait_unlink(thr_t *t) {
-    for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
-    t->next = NULL;
+static inline unsigned wait_hash(uint64_t a) {
+    a ^= a >> 33;
+    a *= 0xff51afd7ed558ccdull;
+    a ^= a >> 33;
+    return (unsigned)(a & WAIT_BUCKET_MASK);
 }
-// Pick a waiter in kernel order: numerically lower priority first, at equal priority the earlier registered first (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
+static inline wait_bucket_t *wait_bucket_for(int kind, uint64_t a) {
+    if (kind == 4) return &g_wait_sync;
+    unsigned idx = wait_hash(a);
+    if (kind == 1) return &g_wait_lock[idx];
+    if (kind == 2) return &g_wait_cond[idx];
+    return &g_wait_addr[idx];
+}
+// Kernel wake order: numerically lower priority first, at equal priority the earlier registered (lower wseq) first
+static inline int wait_before(const thr_t *a, const thr_t *b) {
+    return a->prio < b->prio || (a->prio == b->prio && a->wseq < b->wseq);
+}
+static void wait_unlink(thr_t *t) {
+    wait_bucket_t *b = t->wbucket;
+    if (!b) return;
+    if (t->wprev) t->wprev->wnext = t->wnext;
+    else b->head = t->wnext;
+    if (t->wnext) t->wnext->wprev = t->wprev;
+    else b->tail = t->wprev;
+    t->wprev = t->wnext = NULL;
+    t->wbucket = NULL;
+}
+static void wait_link(thr_t *t) {
+    wait_bucket_t *b = wait_bucket_for(t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
+    t->wbucket = b;
+    if (!b->head) {
+        t->wprev = t->wnext = NULL;
+        b->head = b->tail = t;
+        return;
+    }
+    if (t->wkind == 4 || !wait_before(t, b->tail)) {
+        t->wprev = b->tail;
+        t->wnext = NULL;
+        b->tail->wnext = t;
+        b->tail = t;
+        return;
+    }
+    if (wait_before(t, b->head)) {
+        t->wprev = NULL;
+        t->wnext = b->head;
+        b->head->wprev = t;
+        b->head = t;
+        return;
+    }
+    thr_t *prev = b->tail->wprev;
+    while (prev != b->head && wait_before(t, prev)) prev = prev->wprev;
+    t->wprev = prev;
+    t->wnext = prev->wnext;
+    prev->wnext->wprev = t;
+    prev->wnext = t;
+}
+// Pick the first waiter in kernel order from the target bucket (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
 static uint64_t g_wseq;
 static thr_t *pick(int kind, uint64_t a) {
-    thr_t *b = NULL;
-    for (thr_t *t = g_wait; t; t = t->next) {
-        if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
-        if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
+    for (thr_t *t = wait_bucket_for(kind, a)->head; t; t = t->wnext) {
+        if ((kind == 2 ? t->wkey : t->waddr) == a) return t;
     }
-    return b;
+    return NULL;
 }
 // Holding G. Starting a thread makes it runnable just as waking a waiter does;
 // neither operation promises that an equal-priority or other-core peer has run.
@@ -359,8 +415,8 @@ static void wake(thr_t *t, int64_t res) {
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT.
 // Relative timeouts use host time even in replay: this wait may hold up the next present that advances the guest clock.
 static int64_t block(thr_t *t, int kind, int64_t ns) {
-    t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
-    if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+    if (ns == 0) { t->wkind = 0; t->woke = 0; return R_TIMEOUT; }
+    t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
     hand_leave(t);
     struct timespec dl;
     if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
@@ -382,7 +438,7 @@ static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic
 static void lock_handoff(uint64_t addr) {
     thr_t *w = pick(1, addr); int more = 0;
     if (!w) { st32(addr, 0); return; }
-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
+    for (thr_t *t = w->wnext; t; t = t->wnext) if (t->waddr == addr) { more = 1; break; }
     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
     wake(w, 0);
 }
@@ -396,8 +452,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
     if (!h_peek(v & ~WAITERS_BIT, O_THREAD)) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
-    t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
+    wait_unlink(t);
+    t->wkind = 1; t->waddr = addr; t->wtag = tag;
     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+    wait_link(t);
     return 0;
 }
 
@@ -732,11 +790,10 @@ static int sync_signaled(sync_ref_t ref) {   // holding G
 // Complete each registered wait under G: a clear before the waiter resumes
 // must not erase the notification that already made it runnable.
 static void wake_sync_waiters(const void *obj) {
-    for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
-        if (w->wkind == 4)
-            for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
-                w->widx = i; wake(w, 0); break;
-            }
+    for (thr_t *w = g_wait_sync.head; w; ) { thr_t *n = w->wnext;
+        for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
+            w->widx = i; wake(w, 0); break;
+        }
         w = n; }
 }
 // Handle thread / synchronization SVCs; returns 1 = handled
@@ -1306,7 +1363,14 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0C: { g_lock(); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; g_unlock(); return 1; }
     case 0x0D: { g_lock(); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { t->prio = (int)regs[1]; if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) {
+            int np = (int)regs[1];
+            if (t->prio != np) {
+                t->prio = np;
+                if (t->wbucket && t->wkind >= 1 && t->wkind <= 3) { wait_unlink(t); wait_link(t); }
+            }
+            if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); }
+        }
         regs[0] = t ? 0 : R_BAD_HANDLE; g_unlock(); return 1; }
     // The handle queries below hold G across lookup and read, as every other thread SVC does: CloseHandle frees an exited thread under G, and a lookup without it could read a freed object
     case 0x0E: { g_lock(); thr_t *t = h_get((uint32_t)regs[2], O_THREAD);
@@ -1442,11 +1506,18 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         uint64_t key = regs[0]; int cnt = (int)regs[1], n = 0;
         uint32_t bad = 0, bad_thread = 0; uint64_t bad_addr = 0;   // the first waiter whose lock word named no thread, for the red line after G is let go
         g_lock();
-        for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(2, key)); n++) {   // In kernel order; once turned into a lock wait or woken it is no longer kind 2
-            uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag);
-            if (v && !bad) { bad = v; bad_thread = w->handle; bad_addr = a; }
+        wait_bucket_t *bucket = wait_bucket_for(2, key);
+        thr_t *w = bucket->head;
+        while (w && (cnt <= 0 || n < cnt)) {   // In kernel order; lock_acquire_for unlinks w from this kind-2 bucket
+            thr_t *next = w->wnext;
+            if (w->wkey == key) {
+                uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag);
+                if (v && !bad) { bad = v; bad_thread = w->handle; bad_addr = a; }
+                n++;
+            }
+            w = next;
         }
-        int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+        int left = 0; for (; w; w = w->wnext) if (w->wkey == key) { left = 1; break; }
         if (!left) st32(key, 0);
         g_unlock();
         if (bad) lock_owner_red("SignalProcessWideKey", bad_addr, bad, bad & ~WAITERS_BIT, "waiter", bad_thread, "signalled from", regs[30], "InvalidState to the waiter");
@@ -1472,11 +1543,18 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
         g_lock();
-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        wait_bucket_t *bucket = wait_bucket_for(3, addr);
         int64_t r = 0;
         if (type != 0) {
             int32_t nv = val + 1;
             if (type == 2) {
+                int nw = 0;
+                for (thr_t *w = bucket->head; w; w = w->wnext) {
+                    if (w->waddr == addr) {
+                        nw++;
+                        if (cnt <= 0 || nw > cnt) break;
+                    }
+                }
                 // Waking all (count <= 0) with waiters subtracts 2, not 1 (mesosphere KAddressArbiter::SignalAndModifyByWaitingCountIfEqual; Ryujinx and yuzu agree).
                 // It used to subtract 1: Unity's (Engage) job fences decide from this value whether jobs are done, waiters were let through early, and the particle geometry job disagreed with the main thread's counts and wrote out of bounds (indices into texture objects, writes to a null pointer).
                 if (cnt <= 0) nv = nw > 0 ? val - 2 : val + 1;
@@ -1486,7 +1564,12 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (!cas32(addr, &e, (uint32_t)nv)) r = R_BAD_STATE;
         }
         if (!r) { int n = 0;
-            for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(3, addr)); n++) wake(w, 0); }
+            for (thr_t *w = bucket->head; w && (cnt <= 0 || n < cnt); ) {
+                thr_t *next = w->wnext;
+                if (w->waddr == addr) { wake(w, 0); n++; }
+                w = next;
+            }
+        }
         g_unlock();
         regs[0] = (uint64_t)r; return 1;
     }

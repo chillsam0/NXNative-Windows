@@ -581,17 +581,35 @@ static class P {
         }
     }
 
+    internal static string SafeExtractPath(string rootDir, string archivePath) {
+        if (string.IsNullOrEmpty(archivePath) || archivePath.IndexOf('\0') >= 0 || archivePath.IndexOf('\\') >= 0)
+            throw new InvalidDataException($"unsafe archive path: {archivePath}");
+        string rel = archivePath.TrimStart('/').TrimEnd('/');
+        if (rel.Length == 0 || Path.IsPathRooted(rel))
+            throw new InvalidDataException($"unsafe archive path: {archivePath}");
+        foreach (string seg in rel.Split('/'))
+            if (seg.Length == 0 || seg == "." || seg == "..")
+                throw new InvalidDataException($"unsafe archive path: {archivePath}");
+        string fullRoot = Path.GetFullPath(rootDir);
+        string rootPrefix = fullRoot.EndsWith(Path.DirectorySeparatorChar) ? fullRoot : fullRoot + Path.DirectorySeparatorChar;
+        string fullPath = Path.GetFullPath(Path.Combine(fullRoot, rel));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(rootPrefix, cmp))
+            throw new InvalidDataException($"archive path escapes destination: {archivePath}");
+        return fullPath;
+    }
+
     // Copy out file by file; files identical to the same path in the compare dir become APFS clones instead
     internal static void Copy(Func<IFileSystem> open, string dst, string cmpDir) {
         IFileSystem fs = open();
         long n = 0, cloned = 0, bytes = 0, written = 0; byte[] buf = new byte[4 << 20], cb = new byte[4 << 20];
         foreach (DirectoryEntryEx e in fs.EnumerateEntries("*", SearchOptions.RecurseSubdirectories)) {
-            string rel = e.FullPath.TrimStart('/'), op = Path.Combine(dst, rel);
+            string op = SafeExtractPath(dst, e.FullPath);
             if (e.Type == DirectoryEntryType.Directory) { Directory.CreateDirectory(op); continue; }
+            string cp = cmpDir == null ? null : SafeExtractPath(cmpDir, e.FullPath);
             Directory.CreateDirectory(Path.GetDirectoryName(op)); n++; bytes += e.Size;
             using var f = new UniqueRef<IFile>();
             OpenArchiveFile(fs, ref f.Ref, e.FullPath);
-            string cp = cmpDir == null ? null : Path.Combine(cmpDir, rel);
             try {
                 if (cp != null && File.Exists(cp) && new FileInfo(cp).Length == e.Size && Same(f.Get, cp, e.Size, buf, cb)) {
                     if (File.Exists(op)) File.Delete(op);
@@ -627,6 +645,7 @@ static class P {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         using var o = new StreamWriter(path);
         o.WriteLine("# path\tbytes\tfirst 32 bytes (hex)");
+        string nroRoot = Path.Combine(Path.GetDirectoryName(path) ?? "", "romfs_nro");
         foreach (DirectoryEntryEx e in fs.EnumerateEntries("*", SearchOptions.RecurseSubdirectories)) {
             if (e.Type == DirectoryEntryType.Directory) continue;
             using var f = new UniqueRef<IFile>();
@@ -637,7 +656,7 @@ static class P {
             o.WriteLine($"{e.FullPath}\t{e.Size}\t{Convert.ToHexString(h, 0, (int)got).ToLowerInvariant()}");
             n++; bytes += e.Size;
             if (got == want && e.FullPath.EndsWith(".nro", StringComparison.OrdinalIgnoreCase)) {
-                string op = Path.Combine(Path.GetDirectoryName(path), "romfs_nro", e.FullPath.TrimStart('/'));
+                string op = SafeExtractPath(nroRoot, e.FullPath);
                 Directory.CreateDirectory(Path.GetDirectoryName(op));
                 try { Write(f.Get, op, e.Size, new byte[4 << 20]); } catch (HorizonResultException x) when (HashError(x)) { fs = Failed(e.FullPath, open); File.Delete(op); }
             }

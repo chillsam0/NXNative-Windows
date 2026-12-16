@@ -1267,15 +1267,32 @@ void *dm_game_menu(void) {
 }
 
 // ---- UI helpers ----
+static UIFont *scaled_monospaced_body_font(void) {
+    UITraitCollection *baseTraits = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIContentSizeCategoryLarge];
+    CGFloat baseSize = [UIFont preferredFontForTextStyle:UIFontTextStyleBody compatibleWithTraitCollection:baseTraits].pointSize;
+    UIFont *base = [UIFont monospacedDigitSystemFontOfSize:baseSize weight:UIFontWeightRegular];
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:base];
+}
+
+static UIFont *scaled_bold_font(UIFontTextStyle style) {
+    UITraitCollection *baseTraits = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIContentSizeCategoryLarge];
+    CGFloat baseSize = [UIFont preferredFontForTextStyle:style compatibleWithTraitCollection:baseTraits].pointSize;
+    UIFont *base = [UIFont systemFontOfSize:baseSize weight:UIFontWeightBold];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base];
+}
+
 static UILabel *body_label(NSString *text) {
     UILabel *l = [UILabel new]; l.text = text; l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    l.adjustsFontForContentSizeCategory = YES;
     l.textColor = UIColor.labelColor; l.numberOfLines = 0; l.translatesAutoresizingMaskIntoConstraints = NO;
     return l;
 }
 
 static UILabel *value_label(NSString *text) {
     UILabel *l = [UILabel new]; l.text = text; l.textColor = UIColor.secondaryLabelColor; l.textAlignment = NSTextAlignmentRight;
-    l.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize weight:UIFontWeightRegular];
+    l.font = scaled_monospaced_body_font();
+    l.adjustsFontForContentSizeCategory = YES;
+    l.numberOfLines = 0;
     l.translatesAutoresizingMaskIntoConstraints = NO;
     [l setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [l setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -1287,6 +1304,7 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
     UILabel *l = body_label(title); if (locked) l.textColor = UIColor.tertiaryLabelColor; [st addArrangedSubview:l];
     if (note.length) {
         UILabel *n = body_label(note); n.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        n.adjustsFontForContentSizeCategory = YES;
         n.textColor = UIColor.secondaryLabelColor; [st addArrangedSubview:n];
     }
     return st;
@@ -1340,10 +1358,99 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     self.tableView.backgroundColor = UIColor.clearColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     self.tableView.rowHeight = UITableViewAutomaticDimension; self.tableView.estimatedRowHeight = 56;
+    if (@available(iOS 17.0, *)) {
+        [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
+                           withAction:@selector(handleContentSizeCategoryChange)];
+    }
     __weak DmSettingsVC *w = self;
     self.timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {
         w.memory.text = [NSByteCountFormatter stringFromByteCount:(long long)os_proc_available_memory() countStyle:NSByteCountFormatterCountStyleMemory];
     }];
+}
+- (void)handleContentSizeCategoryChange {
+    [self.tableView reloadData];
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (@available(iOS 17.0, *)) return;
+    if (![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
+        [self handleContentSizeCategoryChange];
+    }
+}
+- (BOOL)isAccessibilityTextSize {
+    return UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+}
+- (UIButtonConfiguration *)pickerButtonConfigWithTitle:(NSString *)title {
+    BOOL isAX = [self isAccessibilityTextSize];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.baseForegroundColor = UIColor.secondaryLabelColor;
+    cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"
+                        withConfiguration:[UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleFootnote scale:UIImageSymbolScaleSmall]];
+    cfg.imagePlacement = NSDirectionalRectEdgeTrailing;
+    cfg.imagePadding = 5;
+    cfg.contentInsets = isAX ? NSDirectionalEdgeInsetsMake(11, 0, 11, 8) : NSDirectionalEdgeInsetsMake(11, 8, 11, 0);
+    cfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+    cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+        NSMutableDictionary *mm = [a mutableCopy]; mm[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; return mm;
+    };
+    return cfg;
+}
+- (UIButtonConfiguration *)actionButtonConfigWithTitle:(NSString *)title {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(11, 0, 11, 0);
+    cfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+    cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+        NSMutableDictionary *mm = [a mutableCopy]; mm[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; return mm;
+    };
+    return cfg;
+}
+- (void)configureRowInContentView:(UIView *)v leading:(UIView *)leading trailing:(UIView *)trailing {
+    UILayoutGuide *g = v.layoutMarginsGuide;
+    BOOL isAX = [self isAccessibilityTextSize];
+    if ([trailing isKindOfClass:UILabel.class]) {
+        ((UILabel *)trailing).textAlignment = isAX ? NSTextAlignmentNatural : NSTextAlignmentRight;
+    }
+    if (isAX) {
+        [trailing setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+        [trailing setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+        UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[leading, trailing]];
+        row.axis = UILayoutConstraintAxisVertical;
+        row.alignment = UIStackViewAlignmentLeading;
+        row.spacing = 8;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [v addSubview:row];
+        NSMutableArray<NSLayoutConstraint *> *cs = [NSMutableArray arrayWithArray:@[
+            [row.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+            [row.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+            [row.topAnchor constraintEqualToAnchor:g.topAnchor],
+            [row.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+            [leading.widthAnchor constraintEqualToAnchor:row.widthAnchor],
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]
+        ]];
+        if (![trailing isKindOfClass:UISwitch.class] && ![trailing isKindOfClass:UIActivityIndicatorView.class]) {
+            [cs addObject:[trailing.widthAnchor constraintLessThanOrEqualToAnchor:row.widthAnchor]];
+        }
+        [NSLayoutConstraint activateConstraints:cs];
+        return;
+    }
+    [v addSubview:leading];
+    [v addSubview:trailing];
+    [trailing setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [trailing setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [NSLayoutConstraint activateConstraints:@[
+        [leading.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+        [leading.topAnchor constraintGreaterThanOrEqualToAnchor:g.topAnchor],
+        [leading.bottomAnchor constraintLessThanOrEqualToAnchor:g.bottomAnchor],
+        [leading.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+        [trailing.leadingAnchor constraintGreaterThanOrEqualToAnchor:leading.trailingAnchor constant:12],
+        [trailing.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+        [trailing.topAnchor constraintGreaterThanOrEqualToAnchor:g.topAnchor],
+        [trailing.bottomAnchor constraintLessThanOrEqualToAnchor:g.bottomAnchor],
+        [trailing.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+        [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]
+    ]];
 }
 - (void)dealloc { [self.timer invalidate]; }
 - (BOOL)hasPrewarm { return prewarm_manifest_available() || prewarm_upload_available(); }
@@ -1497,26 +1604,17 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
         BOOL locked = account_fixed_env() != nil;
         int cur = account_effective_slot();
         UIStackView *lab = label_stack(@"Active user", nil, locked);
-        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-        cfg.title = account_nickname(cur);
-        cfg.baseForegroundColor = UIColor.secondaryLabelColor;
-        cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
-        cfg.imagePlacement = NSDirectionalRectEdgeTrailing; cfg.imagePadding = 5; cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 0);
-        cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
-            NSMutableDictionary *mm = [a mutableCopy]; mm[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; return mm;
-        };
+        UIButtonConfiguration *cfg = [self pickerButtonConfigWithTitle:account_nickname(cur)];
         UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
         b.showsMenuAsPrimaryAction = YES; b.changesSelectionAsPrimaryAction = NO; b.enabled = !locked;
+        b.contentHorizontalAlignment = [self isAccessibilityTextSize] ? UIControlContentHorizontalAlignmentLeading : UIControlContentHorizontalAlignmentTrailing;
+        b.titleLabel.adjustsFontForContentSizeCategory = YES;
         b.menu = [self userPickerMenu];
         b.translatesAutoresizingMaskIntoConstraints = NO;
-        [b setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        [v addSubview:lab]; [v addSubview:b];
         [NSLayoutConstraint activateConstraints:@[
-            [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
-            [lab.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-            [b.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
-            [b.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [b.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+            [b.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+            [b.widthAnchor constraintGreaterThanOrEqualToConstant:44]]];
+        [self configureRowInContentView:v leading:lab trailing:b];
         return c;
     }
 
@@ -1539,9 +1637,7 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     if (ip.section == self.prewarmSection) {
         BOOL hasManifest = prewarm_manifest_available();
         if (hasManifest && ip.row == 0) {
-            UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-            cfg.title = kPrewarmManifestLabel;
-            cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+            UIButtonConfiguration *cfg = [self actionButtonConfigWithTitle:kPrewarmManifestLabel];
             __weak DmSettingsVC *w = self;
             UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
                 DmSettingsVC *me = w; if (!me || me.prewarmUpdating) return;
@@ -1557,9 +1653,14 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
             }]];
             b.enabled = !self.prewarmUpdating;
             b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+            b.titleLabel.adjustsFontForContentSizeCategory = YES;
             b.translatesAutoresizingMaskIntoConstraints = NO;
+            [NSLayoutConstraint activateConstraints:@[
+                [b.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+                [b.widthAnchor constraintGreaterThanOrEqualToConstant:44]]];
             UILabel *sub = body_label(self.prewarmStatus ?: kPrewarmManifestDefaultDetail);
             sub.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+            sub.adjustsFontForContentSizeCategory = YES;
             sub.textColor = UIColor.secondaryLabelColor;
             UIStackView *st = [UIStackView new];
             st.axis = UILayoutConstraintAxisVertical; st.spacing = 4; st.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1568,12 +1669,7 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
                 UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
                 sp.translatesAutoresizingMaskIntoConstraints = NO;
                 [sp startAnimating];
-                [v addSubview:st]; [v addSubview:sp];
-                [NSLayoutConstraint activateConstraints:@[
-                    [st.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [st.topAnchor constraintEqualToAnchor:g.topAnchor], [st.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-                    [sp.leadingAnchor constraintGreaterThanOrEqualToAnchor:st.trailingAnchor constant:12],
-                    [sp.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [sp.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-                    [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+                [self configureRowInContentView:v leading:st trailing:sp];
             } else {
                 [v addSubview:st];
                 [NSLayoutConstraint activateConstraints:@[
@@ -1587,48 +1683,35 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
         UISwitch *sw = [UISwitch new];
         sw.on = prewarm_upload_enabled();
         sw.translatesAutoresizingMaskIntoConstraints = NO;
-        [sw setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         [sw addTarget:self action:@selector(prewarmUploadToggled:) forControlEvents:UIControlEventValueChanged];
-        [v addSubview:lab]; [v addSubview:sw];
-        [NSLayoutConstraint activateConstraints:@[
-            [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
-            [lab.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-            [sw.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
-            [sw.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [sw.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+        [self configureRowInContentView:v leading:lab trailing:sw];
         return c;
     }
     if (ip.section == self.resetSection) {
-        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-        cfg.title = @"Reset to tested defaults"; cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+        UIButtonConfiguration *cfg = [self actionButtonConfigWithTitle:@"Reset to tested defaults"];
         __weak DmSettingsVC *w = self;
         UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) { [w.m reset]; [w.tableView reloadData]; }]];
         b.enabled = self.m.changed; b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+        b.titleLabel.adjustsFontForContentSizeCategory = YES;
         b.translatesAutoresizingMaskIntoConstraints = NO; [v addSubview:b];
         [NSLayoutConstraint activateConstraints:@[
             [b.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [b.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
-            [b.centerYAnchor constraintEqualToAnchor:v.centerYAnchor], [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+            [b.topAnchor constraintEqualToAnchor:g.topAnchor], [b.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+            [b.heightAnchor constraintGreaterThanOrEqualToConstant:44], [b.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
         return c;
     }
     if (ip.section == self.memSection && ip.row == 1) {
         UILabel *l = body_label(@"Increased Memory Limit");
         int on = increased_memory_limit();
         UILabel *st = value_label(on ? @"● On" : @"● Off"); st.textColor = on ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
-        [v addSubview:l]; [v addSubview:st];
-        [NSLayoutConstraint activateConstraints:@[
-            [l.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [st.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [st.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+        [self configureRowInContentView:v leading:l trailing:st];
         return c;
     }
     if (ip.section == self.memSection) {
         UILabel *l = body_label(@"Memory available");
         self.memory = value_label([NSByteCountFormatter stringFromByteCount:(long long)os_proc_available_memory() countStyle:NSByteCountFormatterCountStyleMemory]);
-        [v addSubview:l]; [v addSubview:self.memory];
-        [NSLayoutConstraint activateConstraints:@[
-            [l.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [self.memory.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [self.memory.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+        [self configureRowInContentView:v leading:l trailing:self.memory];
         return c;
     }
 
@@ -1640,6 +1723,8 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
             locked);
         UITextField *tf = [UITextField new];
         tf.translatesAutoresizingMaskIntoConstraints = NO;
+        tf.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        tf.adjustsFontForContentSizeCategory = YES;
         tf.borderStyle = UITextBorderStyleRoundedRect;
         tf.placeholder = @"192.168.0.101, 192.168.0.102";
         tf.text = self.lanPeersText ?: @"";
@@ -1666,17 +1751,11 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
     BOOL locked = [self.m locked:s];
     NSInteger tag = [self.m.settings indexOfObject:s];
     UIStackView *lab = label_stack(s.label, [self.m note:s], locked);
-    NSMutableArray *cs = [NSMutableArray array];
     if ([s.kind isEqualToString:@"range"]) {
         double validVal = 0;
         if (![s validRangeValue:[self.m value:s] out:&validVal]) {
             UILabel *raw = value_label([self.m value:s]);
-            [v addSubview:lab]; [v addSubview:raw];
-            [cs addObjectsFromArray:@[
-                [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
-                [lab.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-                [raw.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
-                [raw.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [raw.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]]];
+            [self configureRowInContentView:v leading:lab trailing:raw];
         } else {
             UILabel *pct = value_label([self.m percentage:s]); pct.tag = 1000 + tag;
             UISlider *sl = [UISlider new]; sl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1684,27 +1763,45 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
             sl.enabled = !locked; sl.accessibilityLabel = s.label; sl.accessibilityValue = pct.text; sl.tag = tag;
             [sl addTarget:self action:@selector(slid:) forControlEvents:UIControlEventValueChanged];
             [sl addTarget:self action:@selector(slidEnd:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
-            [v addSubview:lab]; [v addSubview:pct]; [v addSubview:sl];
-            [cs addObjectsFromArray:@[
-                [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
-                [pct.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
-                [pct.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [pct.firstBaselineAnchor constraintEqualToAnchor:lab.firstBaselineAnchor],
-                [sl.topAnchor constraintEqualToAnchor:lab.bottomAnchor constant:8], [sl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
-                [sl.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [sl.bottomAnchor constraintEqualToAnchor:g.bottomAnchor]]];
+            if ([self isAccessibilityTextSize]) {
+                pct.textAlignment = NSTextAlignmentNatural;
+                [pct setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+                [pct setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+                UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[lab, pct, sl]];
+                row.axis = UILayoutConstraintAxisVertical;
+                row.alignment = UIStackViewAlignmentFill;
+                row.spacing = 8;
+                row.translatesAutoresizingMaskIntoConstraints = NO;
+                [v addSubview:row];
+                [NSLayoutConstraint activateConstraints:@[
+                    [row.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [row.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+                    [row.topAnchor constraintEqualToAnchor:g.topAnchor], [row.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+                    [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+            } else {
+                [v addSubview:lab]; [v addSubview:pct]; [v addSubview:sl];
+                [NSLayoutConstraint activateConstraints:@[
+                    [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
+                    [pct.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
+                    [pct.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [pct.firstBaselineAnchor constraintEqualToAnchor:lab.firstBaselineAnchor],
+                    [sl.topAnchor constraintGreaterThanOrEqualToAnchor:lab.bottomAnchor constant:8],
+                    [sl.topAnchor constraintGreaterThanOrEqualToAnchor:pct.bottomAnchor constant:8],
+                    [sl.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+                    [sl.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [sl.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+                    [v.heightAnchor constraintGreaterThanOrEqualToConstant:48]]];
+            }
         }
     } else {
         UIView *ctl;
         if ([s.kind isEqualToString:@"choice"]) {
-            UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-            cfg.title = [self.m choiceLabel:s]; cfg.baseForegroundColor = UIColor.secondaryLabelColor;
-            cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
-            cfg.imagePlacement = NSDirectionalRectEdgeTrailing; cfg.imagePadding = 5; cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 0);
-            cfg.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
-                NSMutableDictionary *mm = [a mutableCopy]; mm[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; return mm;
-            };
+            UIButtonConfiguration *cfg = [self pickerButtonConfigWithTitle:[self.m choiceLabel:s]];
             UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
             b.showsMenuAsPrimaryAction = YES; b.changesSelectionAsPrimaryAction = NO; b.enabled = !locked;
+            b.contentHorizontalAlignment = [self isAccessibilityTextSize] ? UIControlContentHorizontalAlignmentLeading : UIControlContentHorizontalAlignmentTrailing;
+            b.titleLabel.adjustsFontForContentSizeCategory = YES;
             b.menu = [self menuFor:s button:b];
+            [NSLayoutConstraint activateConstraints:@[
+                [b.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+                [b.widthAnchor constraintGreaterThanOrEqualToConstant:44]]];
             ctl = b;
         } else {
             UISwitch *sw = [UISwitch new]; sw.on = [[self.m value:s] isEqualToString:s.onValue]; sw.enabled = !locked; sw.tag = tag;
@@ -1712,16 +1809,8 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
             ctl = sw;
         }
         ctl.translatesAutoresizingMaskIntoConstraints = NO;
-        [ctl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        [v addSubview:lab]; [v addSubview:ctl];
-        [cs addObjectsFromArray:@[
-            [lab.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [lab.topAnchor constraintEqualToAnchor:g.topAnchor],
-            [lab.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-            [ctl.leadingAnchor constraintGreaterThanOrEqualToAnchor:lab.trailingAnchor constant:12],
-            [ctl.trailingAnchor constraintEqualToAnchor:g.trailingAnchor], [ctl.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]]];
+        [self configureRowInContentView:v leading:lab trailing:ctl];
     }
-    [cs addObject:[v.heightAnchor constraintGreaterThanOrEqualToConstant:48]];
-    [NSLayoutConstraint activateConstraints:cs];
     return c;
 }
 
@@ -1809,6 +1898,10 @@ static NSString *const kLanPeersRowMarker = @"__DM_LAN_PEERS__";
 @property (strong) DmLauncherModel *m;
 @property (copy) void (^play)(void);
 @property (strong) UIButton *playButton;
+@property (strong) NSArray<NSLayoutConstraint *> *regularConstraints;
+@property (strong) NSArray<NSLayoutConstraint *> *stackedConstraints;
+@property BOOL hasAppliedLayout;
+@property BOOL isStackedLayout;
 @property BOOL checkingSync;
 @end
 
@@ -1898,11 +1991,50 @@ static UIImage *app_icon(void) {
         });
     });
 }
+- (BOOL)usesStackedLayoutForTraits:(UITraitCollection *)traits {
+    return traits.horizontalSizeClass != UIUserInterfaceSizeClassRegular ||
+           UIContentSizeCategoryIsAccessibilityCategory(traits.preferredContentSizeCategory);
+}
+- (void)updateLayoutForTraits:(UITraitCollection *)traits {
+    BOOL stacked = [self usesStackedLayoutForTraits:traits];
+    if (self.hasAppliedLayout && self.isStackedLayout == stacked) return;
+    self.hasAppliedLayout = YES;
+    self.isStackedLayout = stacked;
+    if (stacked) {
+        [NSLayoutConstraint deactivateConstraints:self.regularConstraints];
+        [NSLayoutConstraint activateConstraints:self.stackedConstraints];
+    } else {
+        [NSLayoutConstraint deactivateConstraints:self.stackedConstraints];
+        [NSLayoutConstraint activateConstraints:self.regularConstraints];
+    }
+}
+- (void)handleTraitChange {
+    [self updateLayoutForTraits:self.traitCollection];
+    [self.playButton setNeedsUpdateConfiguration];
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (@available(iOS 17.0, *)) return;
+    if (previousTraitCollection.horizontalSizeClass != self.traitCollection.horizontalSizeClass ||
+        ![previousTraitCollection.preferredContentSizeCategory isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
+        [self handleTraitChange];
+    }
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+    UIScrollView *cardScroll = [UIScrollView new];
+    cardScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    cardScroll.alwaysBounceVertical = NO;
+    cardScroll.showsHorizontalScrollIndicator = NO;
+    UIView *cardContent = [UIView new];
+    cardContent.translatesAutoresizingMaskIntoConstraints = NO;
+    [cardScroll addSubview:cardContent];
+
     UIStackView *card = [UIStackView new]; card.axis = UILayoutConstraintAxisVertical; card.alignment = UIStackViewAlignmentCenter; card.spacing = 16;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
     UIImage *icon = app_icon();
     if (icon) {
         UIImageView *iv = [[UIImageView alloc] initWithImage:icon]; iv.layer.cornerRadius = 22; iv.layer.cornerCurve = kCACornerCurveContinuous; iv.clipsToBounds = YES;
@@ -1910,33 +2042,89 @@ static UIImage *app_icon(void) {
         [card addArrangedSubview:iv];
     }
     UILabel *name = [UILabel new]; name.text = [bundle_info(@"CFBundleDisplayName") isKindOfClass:NSString.class] ? bundle_info(@"CFBundleDisplayName") : @"Game";
-    UIFontDescriptor *fd = [[UIFont preferredFontForTextStyle:UIFontTextStyleTitle1].fontDescriptor fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitBold];
-    name.font = [UIFont fontWithDescriptor:fd size:0]; name.numberOfLines = 0; name.textAlignment = NSTextAlignmentCenter; [card addArrangedSubview:name];
+    name.font = scaled_bold_font(UIFontTextStyleTitle1); name.adjustsFontForContentSizeCategory = YES;
+    name.numberOfLines = 0; name.textAlignment = NSTextAlignmentCenter; [card addArrangedSubview:name];
     UILabel *ver = [UILabel new]; ver.text = [NSString stringWithFormat:@"Version %@", bundle_info(@"CFBundleShortVersionString") ?: @""];
-    ver.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCallout]; ver.textColor = UIColor.secondaryLabelColor; [card addArrangedSubview:ver];
+    ver.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCallout]; ver.adjustsFontForContentSizeCategory = YES;
+    ver.numberOfLines = 0; ver.textAlignment = NSTextAlignmentCenter;
+    ver.textColor = UIColor.secondaryLabelColor; [card addArrangedSubview:ver];
     UIButtonConfiguration *cfg = nil;
     SEL glass = NSSelectorFromString(@"prominentGlassButtonConfiguration");
     if ([UIButtonConfiguration respondsToSelector:glass]) cfg = ((UIButtonConfiguration *(*)(id, SEL))[UIButtonConfiguration methodForSelector:glass])(UIButtonConfiguration.class, glass);
     if (!cfg) cfg = [UIButtonConfiguration filledButtonConfiguration];
     cfg.buttonSize = UIButtonConfigurationSizeLarge; cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    UIFontDescriptor *pd = [[UIFont preferredFontForTextStyle:UIFontTextStyleTitle3].fontDescriptor fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitBold];
-    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"Play" attributes:@{NSFontAttributeName: [UIFont fontWithDescriptor:pd size:0]}];
+    cfg.title = @"Play";
+    cfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary *out = [incoming mutableCopy];
+        out[NSFontAttributeName] = scaled_bold_font(UIFontTextStyleTitle3);
+        return out;
+    };
     __weak DmLauncherVC *w = self;
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) { [w checkCloudAndPlay]; }]];
+    b.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [b setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh + 1 forAxis:UILayoutConstraintAxisHorizontal];
     self.playButton = b;
-    [b.widthAnchor constraintEqualToConstant:220].active = YES; [card addArrangedSubview:b];
-    card.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:card];
+    [card addArrangedSubview:b];
+    NSLayoutConstraint *playPrefW = [b.widthAnchor constraintEqualToConstant:220];
+    playPrefW.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        playPrefW,
+        [b.widthAnchor constraintLessThanOrEqualToAnchor:card.widthAnchor],
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+        [b.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
+
+    [cardContent addSubview:card];
+    [self.view addSubview:cardScroll];
 
     DmSettingsVC *list = [[DmSettingsVC alloc] initWithStyle:UITableViewStyleInsetGrouped]; list.m = self.m;
     [self addChildViewController:list]; list.view.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:list.view]; [list didMoveToParentViewController:self];
     UIView *v = self.view; UILayoutGuide *safe = v.safeAreaLayoutGuide;
-    UILayoutGuide *left = [UILayoutGuide new]; [v addLayoutGuide:left];
+
+    NSLayoutConstraint *cardTopHug = [card.topAnchor constraintEqualToAnchor:cardContent.topAnchor constant:16];
+    cardTopHug.priority = UILayoutPriorityDefaultLow;
     [NSLayoutConstraint activateConstraints:@[
-        [list.view.topAnchor constraintEqualToAnchor:v.topAnchor], [list.view.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
-        [list.view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor], [list.view.widthAnchor constraintEqualToAnchor:safe.widthAnchor multiplier:2.0 / 3.0],
-        [left.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [left.trailingAnchor constraintEqualToAnchor:list.view.leadingAnchor],
-        [card.centerXAnchor constraintEqualToAnchor:left.centerXAnchor], [card.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-        [card.widthAnchor constraintLessThanOrEqualToAnchor:left.widthAnchor constant:-32]]];
+        [cardContent.topAnchor constraintEqualToAnchor:cardScroll.contentLayoutGuide.topAnchor],
+        [cardContent.bottomAnchor constraintEqualToAnchor:cardScroll.contentLayoutGuide.bottomAnchor],
+        [cardContent.leadingAnchor constraintEqualToAnchor:cardScroll.contentLayoutGuide.leadingAnchor],
+        [cardContent.trailingAnchor constraintEqualToAnchor:cardScroll.contentLayoutGuide.trailingAnchor],
+        [cardContent.widthAnchor constraintEqualToAnchor:cardScroll.frameLayoutGuide.widthAnchor],
+        [cardContent.heightAnchor constraintGreaterThanOrEqualToAnchor:cardScroll.frameLayoutGuide.heightAnchor],
+        [card.leadingAnchor constraintEqualToAnchor:cardContent.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:cardContent.trailingAnchor constant:-16],
+        [card.topAnchor constraintGreaterThanOrEqualToAnchor:cardContent.topAnchor constant:16],
+        [card.bottomAnchor constraintLessThanOrEqualToAnchor:cardContent.bottomAnchor constant:-16],
+        [card.centerYAnchor constraintEqualToAnchor:cardContent.centerYAnchor],
+        cardTopHug]];
+
+    self.regularConstraints = @[
+        [list.view.topAnchor constraintEqualToAnchor:v.topAnchor],
+        [list.view.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+        [list.view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [list.view.widthAnchor constraintEqualToAnchor:safe.widthAnchor multiplier:2.0 / 3.0],
+        [cardScroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [cardScroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [cardScroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [cardScroll.trailingAnchor constraintEqualToAnchor:list.view.leadingAnchor]];
+
+    NSLayoutConstraint *cardScrollFitH = [cardScroll.heightAnchor constraintEqualToAnchor:cardScroll.contentLayoutGuide.heightAnchor];
+    cardScrollFitH.priority = UILayoutPriorityDefaultHigh;
+    self.stackedConstraints = @[
+        [cardScroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [cardScroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [cardScroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [cardScroll.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor multiplier:0.45],
+        cardScrollFitH,
+        [list.view.topAnchor constraintEqualToAnchor:cardScroll.bottomAnchor],
+        [list.view.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+        [list.view.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [list.view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor]];
+
+    [self updateLayoutForTraits:self.traitCollection];
+    if (@available(iOS 17.0, *)) {
+        [self registerForTraitChanges:@[UITraitHorizontalSizeClass.class, UITraitPreferredContentSizeCategory.class]
+                           withAction:@selector(handleTraitChange)];
+    }
 }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
 - (BOOL)prefersStatusBarHidden { return YES; }

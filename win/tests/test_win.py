@@ -222,6 +222,18 @@ def odc(name, mode, data=b'', ino=1):
 
 
 class Xip(unittest.TestCase):
+    @staticmethod
+    def _build_xip(cpio):
+        half = len(cpio) // 2
+        body = b'pbzx' + struct.pack('>Q', 1 << 24)
+        for part in (cpio[:half], cpio[half:]):
+            c = lzma.compress(part, format=lzma.FORMAT_XZ)
+            body += struct.pack('>QQ', 1 << 24, len(c)) + c
+        toc = (f'<?xml version="1.0"?><xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{len(body)}</length>'
+               '<encoding style="application/octet-stream"/></data></file></toc></xar>').encode()
+        tc_z = zlib.compress(toc)
+        return b'xar!' + struct.pack('>HHQQI', 28, 1, len(tc_z), len(toc), 0) + tc_z + body
+
     def test_extracts_only_the_sdk(self):
         sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
         cpio = (odc('./Xcode.app/Contents/Info.plist', 0o100644, b'skip me') + odc(sdk + 'iPhoneOS.sdk', 0o040755) +
@@ -232,25 +244,87 @@ class Xip(unittest.TestCase):
                 odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/Current', 0o120755, b'A') + odc(sdk + 'iPhoneOS.sdk/F.framework/Headers', 0o120755, b'Versions/Current/Headers') +
                 odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/A/Headers/f.h', 0o100644, b'int f;', ino=10) +
                 odc(sdk + 'iPhoneOS27.3.sdk', 0o120755, b'iPhoneOS.sdk') + odc('TRAILER!!!', 0))
-        half = len(cpio) // 2
-        body = b'pbzx' + struct.pack('>Q', 1 << 24)
-        for part in (cpio[:half], cpio[half:]):
-            c = lzma.compress(part, format=lzma.FORMAT_XZ)
-            body += struct.pack('>QQ', 1 << 24, len(c)) + c
-        toc = (f'<?xml version="1.0"?><xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{len(body)}</length>'
-               '<encoding style="application/octet-stream"/></data></file></toc></xar>').encode()
-        tc_z = zlib.compress(toc)
-        xip = b'xar!' + struct.pack('>HHQQI', 28, 1, len(tc_z), len(toc), 0) + tc_z + body
+        xip = self._build_xip(cpio)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'x.xip'; p.write_bytes(xip); out = Path(d) / 'out'
-            sys.argv = ['extract_xip.py', str(p), str(out)]
-            extract_xip.main()
+            with mock.patch.object(sys, 'argv', ['extract_xip.py', str(p), str(out)]):
+                extract_xip.main()
             self.assertEqual((out / 'iPhoneOS.sdk/SDKSettings.json').read_bytes(), b'{"Version": "27.3"}')
             self.assertEqual((out / 'iPhoneOS.sdk/usr/lib/libz.tbd').read_bytes(), b'tbd')
             self.assertFalse((out / 'Info.plist').exists())
             self.assertFalse((out / 'iPhoneOS27.3.sdk').exists())
             self.assertEqual((out / 'iPhoneOS.sdk/usr/include/canary.h').read_bytes(), b'#define REAL 1\n\0')
             self.assertEqual((out / 'iPhoneOS.sdk/F.framework/Headers/f.h').read_bytes(), b'int f;')
+
+    def test_rejects_path_traversal_and_symlink_escape(self):
+        sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
+        cpio = (
+            odc(sdk + 'iPhoneOS.sdk', 0o040755, b'', ino=1) +
+            odc(sdk + 'iPhoneOS.sdk/SDKSettings.json', 0o100644, b'{"Version": "27.3"}', ino=2) +
+            odc(sdk + '../zipslip_canary.txt', 0o100644, b'zipslip-marker\n', ino=3) +
+            odc(sdk + '../hardlink_canary.txt', 0o100644, b'NULLcanary' + b'\0' * 6, ino=4) +
+            odc('./Xcode.app/Contents/Developer/Platforms/MacOSX.platform/x/carrier.txt', 0o100644, b'hardlink-marker\n', ino=4) +
+            odc(sdk + 'iPhoneOS.sdk/leak_canary.txt', 0o120755, b'../../host_canary.txt', ino=5) +
+            odc(sdk + '../escape_dir', 0o040755, b'', ino=6) +
+            odc(sdk + '/abs_canary.txt', 0o100644, b'abs-marker\n', ino=7) +
+            odc(sdk + '..\\win_canary.txt', 0o100644, b'win-marker\n', ino=8) +
+            odc(sdk + 'C:drive_canary.txt', 0o100644, b'drive-marker\n', ino=9) +
+            odc(sdk + 'iPhoneOS.sdk/root_link', 0o120755, b'..', ino=10) +
+            odc(sdk + 'iPhoneOS.sdk/abs_link', 0o120755, b'/etc/passwd', ino=11) +
+            odc(sdk + 'iPhoneOS.sdk/win_link', 0o120755, b'C:\\Windows\\win.ini', ino=12) +
+            odc(sdk + 'iPhoneOS.sdk/F.framework/Other/up.h', 0o100644, b'int up;', ino=13) +
+            odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/A/Headers/up.h', 0o120755, b'../../../Other/up.h', ino=14) +
+            odc(sdk + 'iPhoneOS27.3.sdk', 0o120755, b'iPhoneOS.sdk', ino=15) +
+            odc('TRAILER!!!', 0, b'', ino=0)
+        )
+        xip = self._build_xip(cpio)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'host_canary.txt').write_bytes(b'host-secret\n')
+            p = root / 'evil.xip'; p.write_bytes(xip); out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['extract_xip.py', str(p), str(out)]):
+                extract_xip.main()
+            self.assertFalse((root / 'zipslip_canary.txt').exists())
+            self.assertFalse((root / 'hardlink_canary.txt').exists())
+            self.assertFalse((root / 'escape_dir').exists())
+            self.assertFalse((root / 'win_canary.txt').exists())
+            self.assertFalse((out / 'abs_canary.txt').exists())
+            self.assertFalse((out / 'C:drive_canary.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/leak_canary.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/root_link').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/abs_link').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/win_link').exists())
+            self.assertFalse((out / 'iPhoneOS27.3.sdk').exists())
+            self.assertEqual((out / 'iPhoneOS.sdk/SDKSettings.json').read_bytes(), b'{"Version": "27.3"}')
+            self.assertEqual((out / 'iPhoneOS.sdk/F.framework/Versions/A/Headers/up.h').read_bytes(), b'int up;')
+
+    def test_safe_child_and_materialize_reject_escaped_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / 'out'; (out / 'iPhoneOS.sdk').mkdir(parents=True)
+            for bad in ('', '.', './', '/', '/etc/passwd', '//host/share', '\\foo', 'a\\..\\b',
+                        'C:foo', 'C:/foo', 'C:\\foo', '../escape', 'iPhoneOS.sdk/../../escape', 'a\x00b'):
+                self.assertIsNone(extract_xip.safe_child(out, bad), f'expected None for {bad!r}')
+            self.assertEqual(extract_xip.safe_child(out, 'iPhoneOS.sdk/a/b'), (out / 'iPhoneOS.sdk/a/b').resolve())
+            host_file = root / 'secret.txt'; host_file.write_bytes(b'secret')
+            links = [
+                ('../outside.txt', 'iPhoneOS.sdk/a'),
+                ('iPhoneOS.sdk/to_root', '..'),
+                ('iPhoneOS.sdk/to_host', '../../secret.txt'),
+                ('iPhoneOS.sdk/to_win_drive', 'C:/secret.txt'),
+                ('iPhoneOS.sdk/to_unc', '\\\\server\\share\\file'),
+            ]
+            if os.name != 'nt':
+                (out / 'iPhoneOS.sdk/preexisting_escape').symlink_to(host_file)
+                links.append(('iPhoneOS.sdk/via_symlink', 'preexisting_escape'))
+            extract_xip.materialize(out, links)
+            self.assertFalse((root / 'outside.txt').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_root').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_host').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_win_drive').exists())
+            self.assertFalse((out / 'iPhoneOS.sdk/to_unc').exists())
+            if os.name != 'nt':
+                self.assertFalse((out / 'iPhoneOS.sdk/via_symlink').exists())
 
 
 class PackIpa(unittest.TestCase):
@@ -641,6 +715,29 @@ print('signatures ok')
         launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
         for sym in sorted(swift_syms):
             self.assertRegex(launcher_m, rf'\b{re.escape(sym)}\s*\(', f'win/ios/Launcher.m missing @_cdecl symbol {sym}')
+
+    def test_launcher_dynamic_type_and_adaptive_layout(self):
+        launcher_m = (WIN / 'ios/Launcher.m').read_text(encoding='utf-8')
+        # Dynamic Type scaling and UIFontMetrics
+        self.assertIn('adjustsFontForContentSizeCategory = YES', launcher_m)
+        self.assertIn('UIFontMetrics metricsForTextStyle:UIFontTextStyleBody', launcher_m)
+        self.assertIn('scaled_bold_font(UIFontTextStyleTitle3)', launcher_m)
+        self.assertNotIn('cfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"Play"', launcher_m)
+        # Adaptive DmLauncherVC layout and scroll view
+        self.assertIn('UIScrollView *cardScroll = [UIScrollView new]', launcher_m)
+        self.assertIn('UITraitHorizontalSizeClass.class', launcher_m)
+        self.assertIn('UITraitPreferredContentSizeCategory.class', launcher_m)
+        self.assertIn('@available(iOS 17.0, *)', launcher_m)
+        self.assertIn('traitCollectionDidChange:', launcher_m)
+        self.assertIn('UIContentSizeCategoryIsAccessibilityCategory(', launcher_m)
+        self.assertIn('playPrefW.priority = UILayoutPriorityDefaultHigh', launcher_m)
+        # Accessible touch targets (>= 44pt, no zero insets)
+        self.assertNotIn('NSDirectionalEdgeInsetsZero', launcher_m)
+        self.assertIn('heightAnchor constraintGreaterThanOrEqualToConstant:44', launcher_m)
+        self.assertIn('widthAnchor constraintGreaterThanOrEqualToConstant:44', launcher_m)
+        # Shared accessibility row stacking helper in DmSettingsVC
+        self.assertIn('configureRowInContentView:', launcher_m)
+        self.assertIn('overrideUserInterfaceStyle = UIUserInterfaceStyleDark', launcher_m)
 
     def test_info_plist_matches_project_yml(self):
         import re, build_app
@@ -1051,6 +1148,56 @@ class Achievements(unittest.TestCase):
         self.assertIsNotNone(fa.validate_trigger('bad:expr'))
         self.assertIsNotNone(fa.validate_trigger('mem:badtype:main+0x10==1'))
         self.assertIsNotNone(fa.validate_trigger('save:u32:slot0.sav==1'))
+
+    def test_traversal_save_paths_and_unsafe_ids_rejected(self):
+        import fetch_achievements as fa
+        # Valid nested relative save path is allowed
+        self.assertIsNone(fa.validate_trigger('save:exists:slot0/save.dat && contains:slot0/save.dat:OK && u8:slot0/save.dat@0==0x4f'))
+
+        # Traversal, absolute, backslash, and dot segments must be rejected
+        for bad_trig in (
+            'save:exists:../canary_outside_save.txt',
+            'save:contains:../canary_outside_save.txt:NX_CANARY_MARKER_42',
+            'save:u8:../canary_outside_save.txt@0==0x4e',
+            'save:exists:/etc/passwd',
+            'save:exists:\\windows\\win.ini',
+            'save:exists:sub\\..\\secret.sav',
+            'save:exists:./valid.sav',
+            'save:exists:slot0//save.dat',
+            'save:exists:slot0/../../escape.sav',
+        ):
+            self.assertIsNotNone(fa.validate_trigger(bad_trig), f'expected error for {bad_trig!r}')
+
+        # Catalog with 1 valid trigger and 3 traversal triggers reports errors for all 3 traversal rows
+        tsv = '\n'.join([
+            'id\ttitle\tdescription\tglobal_pct\thidden\ttrigger',
+            'baseline_valid\tValid Save\tChecks file inside save dir\t50.0\t0\tsave:exists:valid.sav',
+            'trav_exists\tExists Probe\tProbes file outside save dir\t10.0\t0\tsave:exists:../canary_outside_save.txt',
+            'trav_contains\tContains Probe\tSearches file outside save dir\t10.0\t0\tsave:contains:../canary_outside_save.txt:NX_CANARY_MARKER_42',
+            'trav_offset\tOffset Probe\tReads byte outside save dir\t10.0\t0\tsave:u8:../canary_outside_save.txt@0==0x4e',
+        ]) + '\n'
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'achievements.tsv'
+            p.write_text(tsv, encoding='utf-8')
+            _, errs = fa.validate_catalog(p, check_icons=False)
+            self.assertEqual(len(errs), 3, f'expected 3 traversal errors, got: {errs}')
+
+            # Unsafe achievement IDs must be rejected by validate_catalog
+            bad_ids_tsv = '\n'.join([
+                'id\ttitle\tdescription\tglobal_pct\thidden\ttrigger',
+                '../escape\tBad 1\tdesc\t0.0\t0\thook',
+                'dir/name\tBad 2\tdesc\t0.0\t0\thook',
+                'dir\\name\tBad 3\tdesc\t0.0\t0\thook',
+                '..\tBad 4\tdesc\t0.0\t0\thook',
+                'a..b\tBad 5\tdesc\t0.0\t0\thook',
+            ]) + '\n'
+            p_ids = Path(d) / 'bad_ids.tsv'
+            p_ids.write_text(bad_ids_tsv, encoding='utf-8')
+            _, id_errs = fa.validate_catalog(p_ids, check_icons=False)
+            self.assertEqual(len(id_errs), 5, f'expected 5 unsafe-ID errors, got: {id_errs}')
+
+        self.assertEqual(fa.sanitize_icon_stem('..'), 'achievement')
+        self.assertEqual(fa.sanitize_icon_stem('../foo'), 'achievement')
 
     def test_obs_achievement_constant_and_wiring_parity(self):
         import re

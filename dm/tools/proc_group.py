@@ -207,8 +207,9 @@ class ParallelError(Exception):
         super().__init__(f'{item}: exit {returncode}' if returncode else f'{item}: stragglers {describe(stragglers)}')
 
 
-def run_parallel(items, jobs, make_cmd, log_path, *, env=None, tool='subprocess', on_done=None, poll=0.2):
+def run_parallel(items, jobs, make_cmd, log_path, *, env=None, make_cwd=None, tool='subprocess', on_done=None, poll=0.2):
     """Run make_cmd(item) for each item in up to max(1, jobs) concurrent process groups, logging stdout+stderr to log_path(item).
+    When make_cwd is not None, each group runs with cwd=make_cwd(item).
     On a non-zero exit, straggler, or exception (SIGINT on KeyboardInterrupt, else SIGTERM), stops every remaining group and closes
     every open log file before raising ParallelError (or re-raising the exception)."""
     todo = list(items)
@@ -222,7 +223,8 @@ def run_parallel(items, jobs, make_cmd, log_path, *, env=None, tool='subprocess'
                 lp = log_path(item)
                 f = open(lp, 'w')
                 try:
-                    grp = Group(make_cmd(item), env=env, stdout=f, stderr=subprocess.STDOUT)
+                    cwd = make_cwd(item) if make_cwd is not None else None
+                    grp = Group(make_cmd(item), env=env, cwd=cwd, stdout=f, stderr=subprocess.STDOUT)
                 except BaseException:
                     f.close(); raise
                 groups[item] = (grp, f, lp)

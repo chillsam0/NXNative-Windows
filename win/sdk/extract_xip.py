@@ -7,9 +7,41 @@
 # Get Xcode from https://developer.apple.com/download/all/ (a free Apple ID); the Xcode and Apple SDKs Agreement applies to what you extract.
 import concurrent.futures as cf, lzma, os, shutil, struct, sys, time, zlib
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 WANT = '/Platforms/iPhoneOS.platform/Developer/SDKs/'
+
+
+def _is_anchored_or_bad(path_str):
+    if not path_str or '\x00' in path_str or '\\' in path_str or path_str.startswith('/'):
+        return True
+    pp, pw = PurePosixPath(path_str), PureWindowsPath(path_str)
+    return pp.is_absolute() or bool(pp.root) or pw.is_absolute() or bool(pw.drive) or bool(pw.root)
+
+
+def safe_child(out_root, rel):
+    """Return resolved Path strictly inside out_root for an archive relative path, or None if unsafe."""
+    if _is_anchored_or_bad(rel):
+        return None
+    pp, pw = PurePosixPath(rel), PureWindowsPath(rel)
+    if not pp.parts or '..' in pp.parts or '..' in pw.parts:
+        return None
+    root = Path(out_root).resolve()
+    candidate = (root / pp).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        return None
+    return candidate
+
+
+def safe_link_target(out_root, dst, target):
+    """Return resolved symlink target strictly inside out_root, or None if unsafe."""
+    if _is_anchored_or_bad(target):
+        return None
+    root = Path(out_root).resolve()
+    src = (dst.parent / PurePosixPath(target)).resolve()
+    if src == root or not src.is_relative_to(root):
+        return None
+    return src
 
 
 def xar_content(f):
@@ -100,15 +132,21 @@ CANARY = b'NULLcanary'   # the data of a hard link whose bytes another entry of 
 def is_canary(head, size): return size >= len(CANARY) and head.startswith(CANARY) and not head[len(CANARY):].strip(b'\0')
 
 
-def scan(f, start, length):
+def scan(f, start, length, out_root=None):
     """Pass 1: for each SDK file whose data is a canary, the inode key (ino, size) it needs, and which keys some entry carries real bytes for"""
+    root = Path(out_root).resolve() if out_root is not None else Path.cwd().resolve()
     need, have, r = {}, set(), Reader(stream(f, start, length, os.cpu_count() or 4))
     for name, mode, ino, size, pad in entries(r):
         if mode & 0o170000 == 0o100000 and size:
             head = r.read(min(size, 64)); r.skip(size - len(head))
             i = name.find(WANT)
             if is_canary(head, size):
-                if i >= 0: need.setdefault((ino, size), []).append(name[i + len(WANT):])
+                if i >= 0:
+                    rel = name[i + len(WANT):]
+                    if safe_child(root, rel) is not None:
+                        need.setdefault((ino, size), []).append(rel)
+                    elif rel:
+                        print(f'  skipping unsafe hard-link path: {rel}', flush=True)
             else: have.add((ino, size))
         else: r.skip(size)
         r.skip(pad)
@@ -117,17 +155,25 @@ def scan(f, start, length):
 
 def materialize(out, links):
     """write each symlink as a copy of its target, resolving links through links (Versions/Current → A) until nothing more resolves"""
+    out_root = Path(out).resolve()
     todo = [(rel, t) for rel, t in links if '/' in rel.rstrip('/')]   # not the SDK-name alias next to the SDK folder
     while True:
         left = []
         for rel, target in todo:
-            dst = out / rel
-            src = (dst.parent / target) if not target.startswith('/') else None
-            if src is None: print(f'  link {rel} → {target}: absolute, skipped'); continue
-            if dst.exists(): continue
+            dst = safe_child(out_root, rel)
+            if dst is None:
+                print(f'  link {rel} → {target}: unsafe destination, skipped'); continue
+            src = safe_link_target(out_root, dst, target)
+            if src is None:
+                print(f'  link {rel} → {target}: unsafe target, skipped'); continue
+            if dst.exists() or dst.is_symlink(): continue
             if not src.exists(): left.append((rel, target)); continue
-            if src.is_dir(): shutil.copytree(src, dst)
-            else: dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
+            if src.is_dir():
+                if dst.is_relative_to(src):
+                    print(f'  link {rel} → {target}: recursive target, skipped'); continue
+                shutil.copytree(src, dst)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(src, dst)
         if len(left) == len(todo):
             for rel, target in left: print(f'  link {rel} → {target}: target not in the SDK, skipped')
             return
@@ -138,11 +184,12 @@ def main():
     if len(sys.argv) < 2: sys.exit(__doc__ or 'usage: extract_xip.py <Xcode.xip> [out]')
     xip = Path(sys.argv[1]); out = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent / 'out'
     out.mkdir(parents=True, exist_ok=True)
+    out_root = out.resolve()
     t0, n, links = time.time(), 0, []
     with open(xip, 'rb') as f:
         start, length, enc = xar_content(f)
         print(f'xip: Content {length / 2**30:.1f} GB ({enc or "raw"}); writing the iPhoneOS SDK to {out}', flush=True)
-        need, have = scan(f, start, length)
+        need, have = scan(f, start, length, out_root)
         lost = sum(len(v) for k, v in need.items() if k not in have)
         print(f'  pass 1: {sum(map(len, need.values()))} SDK files are hard links whose bytes another entry carries' + (f' ({lost} with no carrier)' if lost else ''), flush=True)
         r = Reader(stream(f, start, length, os.cpu_count() or 4))
@@ -150,14 +197,19 @@ def main():
         for name, mode, ino, size, pad in entries(r):
             i = name.find(WANT)
             rel = name[i + len(WANT):] if i >= 0 else None
+            dst = safe_child(out_root, rel) if rel is not None else None
+            if rel and dst is None:
+                print(f'  skipping unsafe path: {rel}', flush=True)
             kind, key = mode & 0o170000, (ino, size)
-            if rel and kind == 0o120000:   # symlink: its target is the data
+            if dst is not None and kind == 0o120000:   # symlink: its target is the data
                 links.append((rel, r.read(size).decode('utf-8', 'surrogateescape')))
             elif kind == 0o100000:
                 head = r.read(min(size, 64))
                 canary = is_canary(head, size)
-                dsts = [out / rel] if rel and not canary else []
-                if not canary and key in need and key not in done: dsts += [out / p for p in need[key]]; done.add(key)   # the carrier: also every canary link of this inode
+                dsts = [dst] if dst is not None and not canary else []
+                if not canary and key in need and key not in done:
+                    dsts += [p for p in (safe_child(out_root, q) for q in need[key]) if p is not None]
+                    done.add(key)   # the carrier: also every canary link of this inode
                 if dsts:
                     for d in dsts: d.parent.mkdir(parents=True, exist_ok=True)
                     for d in dsts: d.write_bytes(head)
@@ -175,11 +227,11 @@ def main():
                     n += len(dsts)
                 else: r.skip(size - len(head))
             else:
-                if rel and kind == 0o040000: (out / rel).mkdir(parents=True, exist_ok=True)
+                if dst is not None and kind == 0o040000: dst.mkdir(parents=True, exist_ok=True)
                 r.skip(size)
             r.skip(pad)
             if time.time() - last > 10: last = time.time(); print(f'  {r.total / 2**30:.1f} GB read, {n} SDK files', flush=True)
-    materialize(out, links)
+    materialize(out_root, links)
     def _has_canary(p):
         sz = p.stat().st_size
         if sz < len(CANARY): return False
